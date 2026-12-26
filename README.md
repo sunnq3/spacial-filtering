@@ -1,20 +1,17 @@
 # spacial-filtering
 
-Shifts a few mid-frequency 8x8 DCT coefficients per block of an image. Spatial filtering
-(Gaussian, Sobel, high-pass) and a logical mask find the edges, which get a
-stronger change than smooth areas. The result is always saved as
-`<name>_FILTER.jpg`.
+Hides tiny changes in every frequency layer of an image, in luma and colour, and
+always saves the result as `<name>_FILTER.jpg`.
 
-Before that, the image is resampled and put through a simulated camera colour
-pipeline: a Bayer mosaic, Malvar-He-Cutler or bilinear demosaicing, and a 3x3
-colour-correction matrix. Two of the three colours at every
-pixel are then computed from neighbouring samples, which ties R, G and B
-together. With Malvar-He-Cutler,
-channels that differ in fine detail become more alike, while channels that
-already match closely become slightly less so. Bilinear lowers the correlation.
-
-The shifts are multiples of JPEG's quantization steps on JPEG's own 8x8 grid, so
-they survive recompression at the chosen quality.
+1. The image is resampled, then partly blended with a simulated camera colour
+   pipeline: Bayer mosaic, Malvar-He-Cutler or bilinear demosaicing, and a 3x3
+   colour-correction matrix.
+2. Spatial filtering (Gaussian, Sobel, high-pass), local contrast and a logical
+   edge mask decide how strongly each pixel may change.
+3. Soft grain is made in five layers, from 2-4 px to 32-64 px detail. Each is
+   resampled to full size, and all are combined in Y, Cb and Cr.
+4. The JPG is re-saved in memory at lower quality to measure how much of every
+   layer is left. Coarse layers survive best; JPEG removes most fine colour.
 
 ## Browser
 
@@ -28,11 +25,11 @@ To run it locally: `python -m http.server`, then open http://localhost:8000
 ## Command line
 
     pip install pillow numpy
-    python edge_noise.py photo.png --save-mask
+    python edge_noise.py photo.png --verbose
 
-- `--count 3` sets how many coefficients change per block; fewer is less visible
-- `--edge 1.25` and `--smooth 0.75` set the levels; `--smooth 0` limits changes to edges
-- `--survive 75` sets the JPEG quality the changes should survive
-- `--demosaic malvar|bilinear|off`, `--bayer RGGB` and `--ccm-strength 1` control the
-  camera step; `--ccm` takes your own nine matrix values
-- `--resample 0.9` sets the resampling scale; the output keeps the original size
+- `--strength 1` sets the overall size of the change
+- `--balance 0.3` runs from -1 (fine) to 1 (coarse); coarse survives better
+- `--colour 0.4`, `--edge 2` and `--smooth 0.6` set where the change goes
+- `--test-quality 75` sets the JPEG quality used to measure survival
+- `--camera 0.3`, `--demosaic`, `--bayer`, `--ccm-strength` and `--ccm` control the
+  camera step, and `--resample 0.9` the resampling

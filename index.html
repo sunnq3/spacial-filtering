@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Edge Noise</title>
-<meta name="description" content="Modify the mid-frequency DCT coefficients of an image, in your browser.">
+<meta name="description" content="Hide tiny changes in every frequency layer of an image, in your browser.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='none' stroke='%23c2410c' stroke-width='3' stroke-dasharray='2 1'/></svg>">
 <style>
   :root {
@@ -20,17 +20,19 @@
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
-  body { margin: 0; min-height: 100dvh; display: grid; grid-template-columns: minmax(0, 1fr) 320px;
+  body { margin: 0; min-height: 100dvh; display: grid; grid-template-columns: minmax(0, 1fr) 340px;
          background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, sans-serif; }
   main { display: grid; grid-template-rows: minmax(0, 1fr) auto; height: 100dvh; background: var(--stage); }
   #stage { display: grid; place-items: center; min-height: 0; padding: 20px; position: relative; }
   #stage.over { outline: 3px solid var(--accent); outline-offset: -8px; }
-  #view { max-width: 100%; max-height: 100%; min-height: 0; object-fit: contain; }
+  #view { max-width: 100%; max-height: 100%; min-height: 0; object-fit: contain; cursor: zoom-in; }
+  #stage.full { place-items: safe center; overflow: auto; }
+  #stage.full #view { max-width: none; max-height: none; cursor: zoom-out; }
   #drop { text-align: center; cursor: pointer; padding: 48px 32px; border: 2px dashed var(--muted); border-radius: 8px; max-width: 420px; }
   #drop strong { display: block; font-size: 20px; margin-bottom: 6px; }
   #drop span { color: var(--muted); }
   #views { display: flex; justify-content: center; gap: 4px; padding: 0 20px 20px; border: 0; margin: 0; }
-  #views label { cursor: pointer; padding: 8px 16px; border-radius: 6px; }
+  #views label { cursor: pointer; text-align: center; padding: 8px 12px; border-radius: 6px; }
   #views input { position: absolute; opacity: 0; pointer-events: none; }
   #views label:has(:checked) { background: var(--panel); font-weight: 600; }
   aside > * { flex-shrink: 0; }
@@ -45,9 +47,23 @@
   select { margin-top: 6px; text-align: left; }
   #save { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; overflow-wrap: anywhere; }
   #save:not([href]) { opacity: .45; pointer-events: none; }
-  #status { min-height: 3em; overflow-wrap: anywhere; }
+  small { display: block; color: var(--muted); font-size: 13px; line-height: 1.35; }
+  #results { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; border-block: 1px solid var(--line); padding: 16px 0; }
+  .score span { display: block; font-size: 13px; }
+  .score b { font-size: 32px; line-height: 1.15; font-variant-numeric: tabular-nums; }
+  .score small { min-height: 1.35em; }
+  table { grid-column: 1 / -1; width: 100%; border-collapse: separate; border-spacing: 0 3px; font-size: 13px; }
+  caption { text-align: left; font-weight: 600; padding-bottom: 4px; }
+  thead th { text-align: left; font-weight: 400; color: var(--muted); }
+  tbody th { text-align: left; font-weight: 400; }
+  td { width: 35%; padding: 2px 6px; font-variant-numeric: tabular-nums; border-right: 3px solid var(--panel);
+       background: linear-gradient(color-mix(in srgb, var(--accent) 35%, transparent) 0 0) 0 0 / var(--v) 100% no-repeat var(--bg); }
+  details > div { margin-top: 20px; }
+  summary { cursor: pointer; font-weight: 600; }
+  #status { overflow-wrap: anywhere; }
+  #status:empty { display: none; }
   #status.bad { color: var(--accent); }
-  .actions { display: grid; gap: 8px; margin-top: auto; }
+  .actions { display: grid; gap: 8px; margin-top: auto; position: sticky; bottom: -24px; background: var(--panel); padding: 12px 0 24px; margin-bottom: -24px; }
   :is(select, button, .button, input, #drop):focus-visible, #views label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
   @media (max-width: 760px) {
     body { grid-template-columns: minmax(0, 1fr); }
@@ -66,56 +82,91 @@
   </div>
   <fieldset id="views" hidden aria-label="View">
     <label><input type="radio" name="view" value="source">Original</label>
-    <label><input type="radio" name="view" value="mask">Edges</label>
+    <label><input type="radio" name="view" value="map">Strength map</label>
+    <label><input type="radio" name="view" value="change">Change ×8</label>
     <label><input type="radio" name="view" value="output" checked>Filtered</label>
   </fieldset>
 </main>
 <aside>
   <header>
     <h1>Edge Noise</h1>
-    <p>Shifts a few mid-frequency DCT coefficients per 8×8 block, harder at edges. Saves a JPG. Images stay on your device.</p>
+    <p>Hides tiny changes in every detail layer, in luma and colour. Saves a JPG. Images stay on your device.</p>
   </header>
+  <section id="results" hidden aria-label="Results">
+    <div class="score"><span id="survive-label"></span><b id="survival"></b><small id="survival-delta"></small></div>
+    <div class="score"><span>Similar to original</span><b id="similarity"></b><small id="similarity-delta"></small></div>
+    <table>
+      <caption>How much of each layer survives</caption>
+      <thead><tr><th scope="col">Detail size</th><th scope="col">Luma</th><th scope="col">Colour</th></tr></thead>
+      <tbody id="layers"></tbody>
+    </table>
+  </section>
+  <p id="status" role="status">Loading the image engine…</p>
   <div>
-    <div class="row"><label for="count">Changes per 8×8 block</label><output id="count-out"></output></div>
-    <input type="range" id="count" min="1" max="9" step="1" value="3">
+    <div class="row"><label for="strength">Strength</label><output id="strength-out"></output></div>
+    <input type="range" id="strength" min="0" max="4" step="0.1" value="1" aria-describedby="strength-hint">
+    <small id="strength-hint">Higher: change is easier to see. Lower: closer to the original. Survival moves only a little.</small>
   </div>
   <div>
-    <div class="row"><label for="edge">Edge strength</label><output id="edge-out"></output></div>
-    <input type="range" id="edge" min="0" max="6" step="0.25" value="1.25">
+    <div class="row"><label for="balance">Fine or coarse detail</label><output id="balance-out"></output></div>
+    <input type="range" id="balance" min="-1" max="1" step=".1" value=".3" aria-describedby="balance-hint">
+    <small id="balance-hint">Towards coarse: much better survival. Towards fine: crisper grain, but JPEG removes most of it.</small>
   </div>
   <div>
-    <div class="row"><label for="smooth">Smooth-area strength</label><output id="smooth-out"></output></div>
-    <input type="range" id="smooth" min="0" max="4" step="0.25" value="0.75">
+    <div class="row"><label for="colour">Colour change</label><output id="colour-out"></output></div>
+    <input type="range" id="colour" min="0" max="2" step=".1" value=".4" aria-describedby="colour-hint">
+    <small id="colour-hint">Higher: more change in colour. Lower: mostly brightness, which survives better.</small>
   </div>
   <div>
-    <div class="row"><label for="survive">Survive JPEG quality</label><output id="survive-out"></output></div>
-    <input type="range" id="survive" min="30" max="95" step="5" value="75">
+    <div class="row"><label for="edge">Edges and texture</label><output id="edge-out"></output></div>
+    <input type="range" id="edge" min="0" max="5" step="0.25" value="2" aria-describedby="edge-hint">
+    <small id="edge-hint">Higher: more change where detail hides it.</small>
   </div>
+  <div>
+    <div class="row"><label for="smooth">Smooth areas</label><output id="smooth-out"></output></div>
+    <input type="range" id="smooth" min="0" max="5" step=".1" value=".6" aria-describedby="smooth-hint">
+    <small id="smooth-hint">Higher: more change in skies and walls, where it shows first. 0 leaves them alone.</small>
+  </div>
+  <div>
+    <div class="row"><label for="test_quality">Test at JPEG quality</label><output id="test_quality-out"></output></div>
+    <input type="range" id="test_quality" min="30" max="95" step="5" value="75" aria-describedby="test_quality-hint">
+    <small id="test_quality-hint">Doesn’t change the image. Sets how hard the survival test compresses. Lower is harsher.</small>
+  </div>
+  <details>
+    <summary>Resampling and camera</summary>
   <div>
     <div class="row"><label for="resample">Resample through</label><output id="resample-out"></output></div>
-    <input type="range" id="resample" min="50" max="100" step="5" value="90">
+    <input type="range" id="resample" min="50" max="100" step="5" value="90" aria-describedby="resample-hint">
+    <small id="resample-hint">Lower: softer image. 100% turns it off.</small>
   </div>
   <div>
-    <label for="demosaic">Bayer mosaic, rebuilt with</label>
+    <label for="demosaic">Rebuild Bayer mosaic with</label>
     <select id="demosaic">
-      <option value="malvar">Malvar-He-Cutler</option>
-      <option value="bilinear">Bilinear</option>
-      <option value="off">Off</option>
+      <option value="malvar">Malvar-He-Cutler (sharper)</option>
+      <option value="bilinear">Bilinear (softer, more fringes)</option>
     </select>
   </div>
   <div>
-    <div class="row"><label for="ccm">Colour matrix strength</label><output id="ccm-out"></output></div>
-    <input type="range" id="ccm" min="0" max="100" step="5" value="100">
+    <div class="row"><label for="camera">Camera effect</label><output id="camera-out"></output></div>
+    <input type="range" id="camera" min="0" max="100" step="5" value="30" aria-describedby="camera-hint">
+    <small id="camera-hint">Higher: more of the Bayer and colour-matrix look, with more colour fringes at sharp edges. 0 turns it off.</small>
   </div>
   <div>
-    <div class="row"><label for="percent">Edge coverage limit</label><output id="percent-out"></output></div>
-    <input type="range" id="percent" min="1" max="50" step="1" value="10">
+    <div class="row"><label for="ccm_strength">Colour matrix</label><output id="ccm_strength-out"></output></div>
+    <input type="range" id="ccm_strength" min="0" max="100" step="5" value="100" aria-describedby="ccm_strength-hint">
+    <small id="ccm_strength-hint">Higher: more mixing between red, green and blue. Overall colours stay the same.</small>
+  </div>
+  <div>
+    <div class="row"><label for="edge_percent">Edge coverage limit</label><output id="edge_percent-out"></output></div>
+    <input type="range" id="edge_percent" min="1" max="50" step="1" value="10" aria-describedby="edge_percent-hint">
+    <small id="edge_percent-hint">Higher: more of the image counts as an edge.</small>
   </div>
   <div>
     <div class="row"><label for="sigma">Ignore fine detail</label><output id="sigma-out"></output></div>
-    <input type="range" id="sigma" min="0.5" max="5" step="0.1" value="1">
+    <input type="range" id="sigma" min="0.5" max="5" step="0.1" value="1" aria-describedby="sigma-hint">
+    <small id="sigma-hint">Higher: only large, clear edges count.</small>
   </div>
-  <p id="status" role="status">Loading the image engine…</p>
+  </details>
   <div class="actions">
     <a id="save" class="button">Download</a>
     <button id="pick" type="button">Choose image</button>
@@ -128,9 +179,10 @@ const MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "im
                bmp: "image/bmp", avif: "image/avif", ico: "image/x-icon" };
 const RAW = /\.(arw|cr2|cr3|dng|nef|nrw|orf|pef|raf|raw|rw2|srw)$/i;
 
-const worker = new Worker("worker.js", { type: "module" });
+const worker = new Worker("worker.js?v=5", { type: "module" });
 let image = null;              // { name, bytes, seed }
-let urls = {};                 // source / mask / output object URLs
+let urls = {};                 // source / map / change / output object URLs
+let last = null;               // previous scores, to show what a slider did
 let ready = false, dead = false, busy = false, queued = false, jobId = 0, loadId = 0, timer;
 
 function say(text, bad = false) {
@@ -148,7 +200,7 @@ function show() {
   const url = urls[key] || urls.source;
   $("view").hidden = !url;
   if (url) $("view").src = url;
-  $("view").alt = { source: "Original image", mask: "Edge mask", output: "Filtered image" }[key];
+  $("view").alt = { source: "Original image", map: "Strength map: brighter areas change more", change: "Change from the original, amplified 8 times", output: "Filtered image" }[key];
 }
 
 function disableSave() {
@@ -163,12 +215,41 @@ function run() {
   if (busy) { queued = true; return; }
   busy = true;
   say(ready ? "Filtering…" : "Loading the image engine…");
+  const options = { seed: image.seed, demosaic: $("demosaic").value };
+  for (const id in FORMAT) options[id] = $(id).value / (PERCENT.has(id) ? 100 : 1);
   worker.postMessage({
-    id: ++jobId, name: image.name, bytes: image.bytes, seed: image.seed, wantSource: !urls.source,
-    count: +$("count").value, edge: +$("edge").value, smooth: +$("smooth").value, survive: +$("survive").value,
-    resample: $("resample").value / 100, demosaic: $("demosaic").value, ccmStrength: $("ccm").value / 100,
-    edgePercent: +$("percent").value, sigma: +$("sigma").value,
+    id: ++jobId, name: image.name, bytes: image.bytes, wantSource: !urls.source, options,
   });
+}
+
+function delta(id, now, before) {
+  const d = Math.round(now) - Math.round(before ?? now);
+  $(id).textContent = before === undefined ? "" : d ? `${d > 0 ? "up" : "down"} ${Math.abs(d)} from last setting` : "same as last setting";
+}
+
+function showResults(m) {
+  const none = m.survival === undefined || m.survival === null;
+  $("results").hidden = false;
+  $("survive-label").textContent = `Survives JPEG ${m.quality}`;
+  $("survival").textContent = none ? "None" : `${Math.round(m.survival)}%`;
+  $("similarity").textContent = `${Math.round(m.similarity)}%`;
+  delta("survival-delta", m.survival ?? 0, last?.survival);
+  delta("similarity-delta", m.similarity, last?.similarity);
+  last = { survival: m.survival ?? 0, similarity: m.similarity };
+  $("layers").replaceChildren(...(m.layers || []).map((row, i) => {
+    const tr = document.createElement("tr");
+    const th = document.createElement("th");
+    th.scope = "row";
+    th.textContent = `${2 << i}–${4 << i} px`;
+    tr.append(th, ...row.map((v) => {
+      const td = document.createElement("td");
+      td.textContent = v === undefined || v === null ? "off" : `${Math.round(v)}%`;
+      td.style.setProperty("--v", `${v || 0}%`);
+      return td;
+    }));
+    return tr;
+  }));
+  say(none ? "No change applied. Raise Strength, Edges or Smooth areas. Pure black and white are left alone." : "");
 }
 
 worker.onmessage = ({ data: m }) => {
@@ -187,14 +268,13 @@ worker.onmessage = ({ data: m }) => {
   if (m.type === "error") { retryDecoded(m.message); return; }
 
   if (m.source) setUrl("source", m.source);
-  setUrl("mask", m.mask);
+  setUrl("map", m.map, "image/jpeg");
+  setUrl("change", m.change, "image/jpeg");
   setUrl("output", m.output, "image/jpeg");
   $("save").href = urls.output;
   $("save").download = m.name;
   $("save").textContent = `Download ${m.name}`;
-  say(m.survival === undefined || m.survival === null ? "No change applied: both strengths are 0."
-    : `${m.survival.toFixed(0)}% of changes survive a re-save at JPEG quality ${m.survive}. ` +
-      `${m.edgeBlocks.toFixed(0)}% of blocks are edges.`);
+  showResults(m);
   show();
 };
 worker.onerror = () => {
@@ -266,6 +346,8 @@ async function load(file) {
   for (const key of Object.keys(urls)) setUrl(key, null);
   const type = MIME[name.split(".").pop().toLowerCase()];
   if (type) setUrl("source", bytes, type);
+  last = null;
+  $("results").hidden = true;
   $("drop").hidden = true;
   $("views").hidden = false;
   show();
@@ -273,13 +355,15 @@ async function load(file) {
 }
 
 const FORMAT = {
-  count: (v) => v, edge: (v) => `${v}×`, smooth: (v) => (v ? `${v}×` : "Off"), survive: (v) => v,
-  resample: (v) => (v === 100 ? "Off" : `${v}%`), ccm: (v) => (v ? `${v}%` : "Off"),
-  percent: (v) => `${v}%`, sigma: (v) => v.toFixed(1),
+  strength: (v) => (v ? `${v}×` : "Off"), balance: (v) => (v ? `${v > 0 ? "Coarse" : "Fine"} ${Math.abs(v)}` : "Even"),
+  colour: (v) => (v ? `${v}×` : "Off"), edge: (v) => `${v}×`, smooth: (v) => (v ? `${v}×` : "Off"),
+  test_quality: (v) => v, resample: (v) => (v === 100 ? "Off" : `${v}%`), camera: (v) => (v ? `${v}%` : "Off"),
+  ccm_strength: (v) => (v ? `${v}%` : "Off"), edge_percent: (v) => `${v}%`, sigma: (v) => v.toFixed(1),
 };
+const PERCENT = new Set(["resample", "camera", "ccm_strength"]);
 function labels() {
   for (const id in FORMAT) $(`${id}-out`).value = FORMAT[id](+$(id).value);
-  $("ccm").disabled = $("demosaic").value === "off";
+  $("ccm_strength").disabled = $("demosaic").disabled = $("camera").value === "0";
 }
 labels();
 
@@ -291,6 +375,15 @@ for (const id of [...Object.keys(FORMAT), "demosaic"]) {
   });
 }
 $("views").addEventListener("change", show);
+$("view").addEventListener("click", (e) => {
+  // Zoom to actual pixels around the point that was clicked, or back to fit.
+  const box = $("view").getBoundingClientRect();
+  const x = (e.clientX - box.left) / box.width, y = (e.clientY - box.top) / box.height;
+  if ($("stage").classList.toggle("full")) {
+    $("stage").scrollTo(x * $("view").offsetWidth - $("stage").clientWidth / 2,
+                        y * $("view").offsetHeight - $("stage").clientHeight / 2);
+  }
+});
 $("pick").addEventListener("click", () => $("file").click());
 $("file").addEventListener("change", (e) => { load(e.target.files[0]); e.target.value = ""; });
 addEventListener("paste", (e) => load(e.clipboardData.files[0]));

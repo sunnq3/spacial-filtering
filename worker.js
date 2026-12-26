@@ -30,21 +30,26 @@ def preview(path):
         img.save(buf, "PNG")
         return buf.getvalue()
 
-def run(name, data, count, edge, smooth, survive, resample, demosaic, ccm_strength, edge_percent, sigma, seed, want_source):
+def jpeg(pixels):
+    buf = io.BytesIO()
+    Image.fromarray(pixels).save(buf, "JPEG", quality=90)
+    return buf.getvalue()
+
+def run(name, data, options, want_source):
     shutil.rmtree(WORK, ignore_errors=True)
     WORK.mkdir()
     path = WORK / name
     path.write_bytes(data.to_bytes())
-    args = argparse.Namespace(count=count, edge=edge, smooth=smooth, survive=survive, resample=resample,
-                              demosaic=demosaic, bayer="RGGB", ccm=None,
-                              ccm_strength=ccm_strength, edge_percent=edge_percent, sigma=sigma, quality=95,
-                              seed=seed, save_mask=True)
+    args = argparse.Namespace(**options.to_py(), ccm=None, bayer="RGGB", quality=95,
+                              save_mask=False, verbose=False)
     try:
         source = preview(path) if want_source else None
         saved, stats = edge_noise.filter_file(path, args)
-        mask = path.with_name(path.stem + "_MASK.png")
-        return (saved.name, saved.read_bytes(), mask.read_bytes(), source,
-                stats["edge_blocks"], stats["survival"])
+        # What changed, eight times stronger, around mid grey.
+        change = np.asarray(stats["pixels"], np.int16) - np.asarray(stats["source"], np.int16)
+        change = np.uint8(np.clip(128 + 8 * change, 0, 255))
+        return (saved.name, saved.read_bytes(), source, jpeg(stats["map"]), jpeg(change),
+                stats["survival"], stats["layers"], stats["similarity"])
     finally:
         shutil.rmtree(WORK, ignore_errors=True)
 `;
@@ -52,7 +57,7 @@ def run(name, data, count, edge, smooth, survive, resample, demosaic, ccm_streng
 const ready = (async () => {
   const [runtime, script] = await Promise.all([
     loadPyodide(),
-    fetch(new URL("edge_noise.py", import.meta.url)).then((r) => {
+    fetch(new URL("edge_noise.py" + self.location.search, import.meta.url)).then((r) => {
       if (!r.ok) throw new Error(`edge_noise.py: HTTP ${r.status}`);
       return r.text();
     }),
@@ -81,14 +86,13 @@ onmessage = async ({ data: job }) => {
       heifReady = true;
     }
     const run = py.globals.get("run");
-    const result = run(job.name, new Uint8Array(job.bytes), job.count, job.edge, job.smooth, job.survive,
-      job.resample, job.demosaic, job.ccmStrength, job.edgePercent, job.sigma, job.seed, job.wantSource);
-    const [name, output, mask, source, edgeBlocks, survival] =
+    const result = run(job.name, new Uint8Array(job.bytes), job.options, job.wantSource);
+    const [name, output, source, map, change, survival, layers, similarity] =
       result.toJs({ create_pyproxies: false });
     result.destroy();
     run.destroy();
-    postMessage({ type: "done", id: job.id, name, output, mask, source, edgeBlocks, survival,
-      survive: job.survive });
+    postMessage({ type: "done", id: job.id, name, output, source, map, change,
+      survival, layers, similarity, quality: job.options.test_quality });
   } catch (e) {
     postMessage({ type: "error", id: job.id, message: reason(e) });
   }

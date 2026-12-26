@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
-"""Modify the mid-frequency 8x8 DCT coefficients of an image, guided by edges.
+"""Hide tiny changes in every frequency layer of an image, luma and colour.
 
 Pipeline
   1. Resampling         scale down and back to the original size
   2. Camera colour      Bayer mosaic, demosaic and 3x3 colour-correction matrix,
-                        which ties fine detail in R, G and B together
+                        blended with the resampled image
   3. Spatial filtering  Gaussian low-pass, Sobel gradient, high-pass residual
   4. Logical masking    edge = (gradient is strong) AND (high-pass is strong)
-  5. DCT modification   shift a few mid-frequency luma coefficients per 8x8 block,
-                        with one level for edge blocks and one for smooth blocks
-  6. JPEG output        saved as <name>_FILTER.jpg
-
-Shifts are multiples of the JPEG quantization step at --survive quality, on
-JPEG's own 8x8 grid, so recompressing at that quality doesn't round them away.
+  5. Layers             soft grain in five octaves, fine to coarse, made at its
+                        own size, resampled up and combined in Y, Cb and Cr;
+                        stronger at edges and texture, faded near black and white
+  6. JPEG output        saved as <name>_FILTER.jpg, then re-saved in memory at
+                        --test-quality to measure how much of each layer is left
 
     python edge_noise.py photo.png            ->  photo_FILTER.jpg
-    python edge_noise.py *.png --count 4 --smooth 1 --save-mask
+    python edge_noise.py *.png --strength 1.5 --balance 0.6 --save-mask
 
 Requires:  pip install pillow numpy
 Optional:  pip install pillow-heif  (HEIC/HEIF)
@@ -40,26 +39,8 @@ RAW_EXTS = {".arw", ".cr2", ".cr3", ".dng", ".nef", ".nrw", ".orf", ".pef",
             ".raf", ".raw", ".rw2", ".srw"}
 LUMA = np.float32([0.299, 0.587, 0.114])
 
-# Standard JPEG luminance quantization table (quality 50).
-Q50 = np.array([[16, 11, 10, 16, 24, 40, 51, 61],
-                [12, 12, 14, 19, 26, 58, 60, 55],
-                [14, 13, 16, 24, 40, 57, 69, 56],
-                [14, 17, 22, 29, 51, 87, 80, 62],
-                [18, 22, 37, 56, 68, 109, 103, 77],
-                [24, 35, 55, 64, 81, 104, 113, 92],
-                [49, 64, 78, 87, 103, 121, 120, 101],
-                [72, 92, 95, 98, 112, 100, 103, 99]])
-
-# Mid band: diagonals 3-5 of the 8x8 block (0 is the average, 14 the finest).
-# Row 0 and column 0 are left out: they draw straight stripes, which the eye
-# picks up more easily than the diagonal patterns of the other nine.
-_v, _u = np.mgrid[:8, :8]
-MID = (_u + _v >= 3) & (_u + _v <= 5) & (_u > 0) & (_v > 0)
-
-# Orthonormal DCT-II matrix: coefficients = D @ block @ D.T
-DCT = np.sqrt(2 / 8) * np.cos((2 * _u + 1) * _v * np.pi / 16)
-DCT[0] /= np.sqrt(2)
-DCT = DCT.astype(np.float32)
+LAYERS = 5          # octaves: details of about 2-4, 4-8, 8-16, 16-32, 32-64 px
+SAMPLE = 1536       # largest side of the centre crop used for measurements
 
 
 # ---------------------------------------------------------------- filtering
@@ -70,12 +51,19 @@ def convolve_1d(img, kernel, axis):
     pad = [(0, 0), (0, 0)]
     pad[axis] = (r, r)
     padded = np.pad(img, pad, mode="edge")
-    n = img.shape[axis]
+    h, w = img.shape
     out = np.zeros_like(img)
-    for i, weight in enumerate(kernel[::-1]):
-        window = [slice(None), slice(None)]
-        window[axis] = slice(i, i + n)
-        out += float(weight) * padded[tuple(window)]
+    taps = [(i, float(k)) for i, k in enumerate(kernel[::-1]) if k]
+    # Strips small enough for the CPU cache are much faster on large images.
+    strip = max(1, 65536 // max(w, 1))
+    part = np.empty((strip, w), img.dtype)
+    for top in range(0, h, strip):
+        rows = min(strip, h - top)
+        target, scratch = out[top:top + rows], part[:rows]
+        for i, weight in taps:
+            y, x = (top + i, 0) if axis == 0 else (top, i)
+            np.multiply(padded[y:y + rows, x:x + w], weight, out=scratch)
+            target += scratch
     return out
 
 
@@ -189,7 +177,7 @@ def demosaic(raw, pattern, method):
 
 def camera_colour(rgb, args):
     """sRGB -> camera RGB -> Bayer mosaic -> demosaic -> CCM -> sRGB (0..255)."""
-    if args.demosaic == "off":
+    if args.demosaic == "off" or args.camera == 0:
         return rgb
     # The matrix is undone before the mosaic and applied after it, so overall
     # colours hold while interpolation errors get mixed between the channels.
@@ -202,76 +190,106 @@ def camera_colour(rgb, args):
     raw = mosaic(linear @ to_camera, args.bayer)
     linear = np.clip(demosaic(raw, args.bayer, args.demosaic) @ from_camera, 0, 1)
     v = np.where(linear <= 0.0031308, linear * 12.92, 1.055 * linear ** (1 / 2.4) - 0.055)
-    return (v * 255).astype(np.float32)
+    return (rgb + args.camera * (v * 255 - rgb)).astype(np.float32)
 
 
-# ---------------------------------------------------------------------- DCT
+# ------------------------------------------------------------------- layers
 
-def to_blocks(plane):
-    """Split a 2-D array into (rows, cols, 8, 8), replicating the borders."""
-    h, w = plane.shape
-    p = np.pad(plane, ((0, -h % 8), (0, -w % 8)), mode="edge")
-    return p.reshape(p.shape[0] // 8, 8, p.shape[1] // 8, 8).swapaxes(1, 2)
-
-
-def from_blocks(blocks, shape):
-    rows, cols = blocks.shape[:2]
-    return blocks.swapaxes(1, 2).reshape(rows * 8, cols * 8)[:shape[0], :shape[1]]
-
-
-def forward_dct(plane):
-    return DCT @ to_blocks(plane) @ DCT.T
+def strength_map(luma, mask, args):
+    """How strongly each pixel may change, given luma in 0..1."""
+    mean = gaussian_blur(luma, 2)
+    contrast = np.sqrt(np.maximum(gaussian_blur(luma**2, 2) - mean**2, 0))
+    texture = contrast / (contrast + 0.04)           # 0 when flat, towards 1 when busy
+    busy = np.maximum(texture, gaussian_blur(mask.astype(np.float32), 1.5))
+    gain = args.smooth + (args.edge - args.smooth) * busy
+    # Fade out near pure black and white, where changes would clip.
+    return gain * np.clip(np.minimum(luma, 1 - luma) * 255 / 16, 0, 1)
 
 
-def inverse_dct(coefficients, shape):
-    return from_blocks(DCT.T @ coefficients @ DCT, shape)
+def grain_layer(shape, octave, rng):
+    """Soft random grain of one octave with an RMS of 1."""
+    small = [(n + 2**octave - 1) >> octave for n in shape]
+    grain = rng.standard_normal(small, dtype=np.float32)
+    grain -= gaussian_blur(grain, 1.0)
+    if octave:
+        grain = np.asarray(Image.fromarray(grain).resize(shape[::-1], Image.Resampling.BICUBIC))
+    rms = float(np.sqrt(np.mean(grain**2)))
+    return grain / rms if rms > 1e-6 else np.zeros(shape, np.float32)
 
 
-def quant_steps(quality):
-    """JPEG luminance quantization steps at a quality from 1 to 100."""
-    scale = 5000 / quality if quality < 50 else 200 - 2 * quality
-    return np.clip((Q50 * scale + 50) // 100, 1, 255).astype(np.float32)
+def layer_levels(args):
+    """RMS of every layer for (Y, Cb, Cr), in 0-255 levels."""
+    octave = np.arange(LAYERS)[:, None] - (LAYERS - 1) / 2
+    # Colour leans a little coarser, because JPEG discards most fine colour.
+    tilt = 2.0 ** (octave * (args.balance + np.array([0, 0.3, 0.3])))
+    tilt *= np.sqrt(LAYERS / np.sum(tilt**2, axis=0))
+    return args.strength * 0.6 * tilt * np.array([1, args.colour, args.colour])
 
 
-def modify_mid_band(rgb, edge_blocks, args, rng):
-    """Shift mid-band coefficients. Returns (rgb, original DCT, shifts)."""
-    steps = quant_steps(args.survive) * MID
-    count = min(args.count, int(MID.sum()))
-    # Pure white, black and saturated colours would clip half of each change,
-    # so leave headroom of three times its RMS size in smooth areas.
-    room = min(3 * args.smooth * float(np.sqrt((steps**2).sum() / MID.sum() * count / 64)), 100)
-    rgb = np.clip(rgb, room, 255 - room)
-    luma = rgb @ LUMA
-    coefficients = forward_dct(luma)
-
-    # Survival depends on the size of each shift, visibility on how many there
-    # are, so change only `count` positions, picked at random in every block.
-    order = np.where(MID, rng.random(coefficients.shape, dtype=np.float32), 2)
-    order = order.reshape(*order.shape[:2], 64)
-    picked = np.zeros(order.shape, bool)
-    np.put_along_axis(picked, np.argpartition(order, count - 1)[..., :count], True, -1)
-    picked = picked.reshape(coefficients.shape)
-
-    signs = rng.integers(0, 2, coefficients.shape, dtype=np.int8) * 2 - 1
-    level = np.where(edge_blocks, args.edge, args.smooth).astype(np.float32)
-    shifts = signs * level[..., None, None] * steps * picked
-
-    changed = inverse_dct(coefficients + shifts, luma.shape)
-    # Adding the same amount to R, G and B changes luma and leaves chroma alone.
-    return rgb + (changed - luma)[..., None], coefficients, shifts
+def add_layers(rgb, gain, args, rng, window):
+    """Combine all layers into the image. Also returns them inside `window`."""
+    levels = layer_levels(args)
+    out = rgb.copy()
+    kept = np.zeros((LAYERS, 3, *gain[window].shape), np.float32)
+    to_rgb_mix = [(1, 1, 1), (0, -0.344136, 1.772), (1.402, -0.714136, 0)]   # Y, Cb, Cr
+    for c in range(3):
+        change = np.zeros_like(gain)
+        for octave in range(LAYERS):
+            if levels[octave, c]:
+                layer = grain_layer(gain.shape, octave, rng) * gain * float(levels[octave, c])
+                kept[octave, c] = layer[window]
+                change += layer
+        for channel, mix in enumerate(to_rgb_mix[c]):
+            if mix:
+                out[..., channel] += mix * change
+    return out, kept
 
 
-def survival(jpeg, quality, coefficients, shifts):
-    """Percent of shifts still at half size or more after recompression."""
-    moved = shifts != 0
-    if not moved.any():
-        return None
-    buf = io.BytesIO()
-    with Image.open(io.BytesIO(jpeg)) as img:
-        img.save(buf, "JPEG", quality=quality)
-    with Image.open(buf) as img:
-        after = forward_dct(np.asarray(img.convert("RGB"), np.float32) @ LUMA)
-    return float(np.mean((after - coefficients)[moved] / shifts[moved] >= 0.5) * 100)
+# -------------------------------------------------------------- measurements
+
+def centre_window(shape):
+    """A centre crop on JPEG's 16-pixel grid, so big images stay quick."""
+    return tuple(slice(max(0, (n - SAMPLE) // 2 // 16 * 16), max(0, (n - SAMPLE) // 2 // 16 * 16) + min(n, SAMPLE))
+                 for n in shape)
+
+
+def to_uint8(rgb):
+    return np.uint8(np.clip(np.rint(rgb), 0, 255))
+
+
+def resave(pixels, *qualities):
+    """Pixels after saving as JPEG once per quality, as float YCbCr planes."""
+    img = Image.fromarray(pixels)
+    for i, quality in enumerate(qualities):
+        buf = io.BytesIO()
+        # The first save matches the output file; later ones use the usual 4:2:0.
+        img.save(buf, "JPEG", quality=quality, subsampling=0 if i == 0 else 2)
+        img = Image.open(buf).convert("RGB")
+    return np.asarray(img.convert("YCbCr"), np.float32).transpose(2, 0, 1)
+
+
+def survival(before, after, layers, args):
+    """Percent of the change left after a re-save: (overall, per layer)."""
+    left = (resave(after, args.quality, args.test_quality)
+            - resave(before, args.quality, args.test_quality))
+    # Projecting onto each layer finds how much of it is still in the picture.
+    found = np.einsum("chw,lchw->lc", left, layers, dtype=np.float64)
+    made = np.einsum("lchw,lchw->lc", layers, layers, dtype=np.float64)
+    if made.sum() < 1:
+        return None, None
+    percent = lambda f, m: float(np.clip(100 * f / m, 0, 100)) if m > 0 else None
+    table = [[percent(f[0], m[0]), percent(f[1:].sum(), m[1:].sum())] for f, m in zip(found, made)]
+    return percent(found.sum(), made.sum()), table
+
+
+def similarity(a, b):
+    """SSIM of two luma planes in 0..255; 100 means identical."""
+    blur = lambda x: gaussian_blur(x, 1.5)
+    ma, mb = blur(a), blur(b)
+    va, vb, cov = blur(a * a) - ma**2, blur(b * b) - mb**2, blur(a * b) - ma * mb
+    c1, c2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
+    ssim = (2 * ma * mb + c1) * (2 * cov + c2) / ((ma**2 + mb**2 + c1) * (va + vb + c2))
+    return float(ssim.mean() * 100)
 
 
 # ----------------------------------------------------------------- file I/O
@@ -323,45 +341,56 @@ def filter_file(path, args):
         exif = src.info.get("exif")
         if exif and len(exif) < 65000:               # JPEG's limit for EXIF
             opts["exif"] = exif
-        img = resample(to_rgb(src), args.resample)
+        source = to_rgb(src)
 
-    rgb = camera_colour(np.asarray(img, np.float32), args)
-    mask = edge_mask(rgb @ LUMA / 255, args.sigma, args.edge_percent)
-    edge_blocks = to_blocks(mask).mean(axis=(2, 3)) >= 1 / 16
-    out, coefficients, shifts = modify_mid_band(rgb, edge_blocks, args, rng)
-    out = Image.fromarray(np.uint8(np.clip(np.rint(out), 0, 255)))
+    base = camera_colour(np.asarray(resample(source, args.resample), np.float32), args)
+    luma = base @ LUMA / 255
+    gain = strength_map(luma, edge_mask(luma, args.sigma, args.edge_percent), args)
+    window = centre_window(gain.shape)
+    out, layers = add_layers(base, gain, args, rng, window)
+    out = to_uint8(out)
 
     buf = io.BytesIO()
-    out.save(buf, "JPEG", quality=args.quality, subsampling=0, **opts)
+    Image.fromarray(out).save(buf, "JPEG", quality=args.quality, subsampling=0, **opts)
     saved = path.with_name(f"{path.stem}_FILTER.jpg")
     saved.write_bytes(buf.getvalue())
 
-    stats = {"edge_blocks": float(edge_blocks.mean() * 100),
-             "survival": survival(buf.getvalue(), args.survive, coefficients, shifts)}
-    kept = "no change applied" if stats["survival"] is None else (
-        f"{stats['survival']:.0f}% of changes survive JPEG quality {args.survive}")
-    print(f"{path} -> {saved}  ({stats['edge_blocks']:.1f}% edge blocks, {kept})")
+    overall, table = survival(to_uint8(base[window]), out[window], layers, args)
+    original = np.asarray(source, np.float32)[window]
+    stats = {"survival": overall, "layers": table,
+             "similarity": similarity(original @ LUMA, out[window].astype(np.float32) @ LUMA),
+             "source": source, "pixels": out,
+             "map": to_uint8(255 * gain / max(args.edge, args.smooth, 1e-6))}
+    kept = "no change applied" if overall is None else (
+        f"{overall:.0f}% survives JPEG quality {args.test_quality}")
+    print(f"{path} -> {saved}  ({kept}, {stats['similarity']:.1f}% similar to the original)")
+    if table and args.verbose:
+        for octave, row in enumerate(table):
+            cells = ["   -" if v is None else f"{v:3.0f}%" for v in row]
+            print(f"  {2 << octave:2d}-{4 << octave:2d} px layer survives: luma {cells[0]}  colour {cells[1]}")
     if args.save_mask:
         mask_path = path.with_name(f"{path.stem}_MASK.png")
-        big = np.repeat(np.repeat(edge_blocks, 8, 0), 8, 1)[:mask.shape[0], :mask.shape[1]]
-        Image.fromarray(big.astype(np.uint8) * 255).save(mask_path)
-        print(f"  edge blocks -> {mask_path}")
+        Image.fromarray(stats["map"]).save(mask_path)
+        print(f"  strength map -> {mask_path}")
     return saved, stats
 
 
 def main():
     p = argparse.ArgumentParser(
-        description="Modify mid-frequency DCT coefficients, guided by an edge mask.")
+        description="Hide tiny changes in every frequency layer, luma and colour.")
     p.add_argument("images", nargs="+", type=Path)
-    p.add_argument("--count", type=int, default=3,
-                   help="coefficients changed per 8x8 block, 1-9; fewer is less visible (default 3)")
-    p.add_argument("--edge", type=float, default=1.25,
-                   help="level in edge blocks, in quantization steps (default 1.25)")
-    p.add_argument("--smooth", type=float, default=0.75,
-                   help="level everywhere else; 0 limits changes to edges, and below about "
-                        "0.6 changes stop surviving (default 0.75)")
-    p.add_argument("--survive", type=int, default=75,
-                   help="JPEG quality the changes should survive (default 75)")
+    p.add_argument("--strength", type=float, default=1,
+                   help="overall size of the change (default 1)")
+    p.add_argument("--balance", type=float, default=0.3,
+                   help="-1 favours fine layers, 1 coarse layers, which survive better (default 0.3)")
+    p.add_argument("--colour", type=float, default=0.4,
+                   help="colour change relative to luma; 0 is luma only (default 0.4)")
+    p.add_argument("--edge", type=float, default=2,
+                   help="level at edges and busy texture (default 2)")
+    p.add_argument("--smooth", type=float, default=0.6,
+                   help="level in smooth areas; 0 leaves them alone (default 0.6)")
+    p.add_argument("--test-quality", type=int, default=75,
+                   help="JPEG quality used to measure survival (default 75)")
     p.add_argument("--resample", type=float, default=0.9,
                    help="scale to resample through before returning to full size; "
                         "1 turns it off (default 0.9)")
@@ -370,6 +399,8 @@ def main():
                         "and the colour matrix (default malvar)")
     p.add_argument("--bayer", choices=["RGGB", "BGGR", "GRBG", "GBRG"], default="RGGB",
                    help="Bayer pattern (default RGGB)")
+    p.add_argument("--camera", type=float, default=0.3,
+                   help="how much of the camera step to blend in, 0-1 (default 0.3)")
     p.add_argument("--ccm-strength", type=float, default=1,
                    help="0 is no colour matrix, 1 the full matrix (default 1)")
     p.add_argument("--ccm", type=float, nargs=9, metavar="M",
@@ -382,15 +413,17 @@ def main():
                    help="JPEG quality of the output file (default 95)")
     p.add_argument("--seed", type=int, help="make the pattern repeatable")
     p.add_argument("--save-mask", action="store_true",
-                   help="also write the edge blocks as <name>_MASK.png")
+                   help="also write the strength map as <name>_MASK.png")
+    p.add_argument("--verbose", action="store_true",
+                   help="also print how much of each layer survives")
     args = p.parse_args()
-    if (args.sigma <= 0 or args.edge < 0 or args.smooth < 0 or not 0 < args.resample <= 1
-            or not 1 <= args.count <= 9
-            or not 0 <= args.edge_percent <= 100
-            or not 0 <= args.ccm_strength <= 1
-            or not 1 <= args.survive <= 100 or not 1 <= args.quality <= 100):
-        p.error("need sigma > 0, levels >= 0, count in 1-9, resample and ccm-strength in 0-1, edge-percent in 0-100, "
-                "and qualities in 1-100")
+    limits = {"strength": (0, 20), "balance": (-1, 1), "colour": (0, 5), "edge": (0, 10),
+              "smooth": (0, 10), "test_quality": (1, 100), "quality": (1, 100),
+              "resample": (0.1, 1), "camera": (0, 1), "ccm_strength": (0, 1),
+              "edge_percent": (0, 100), "sigma": (0.1, 20)}
+    for name, (low, high) in limits.items():
+        if not low <= getattr(args, name) <= high:
+            p.error(f"--{name.replace('_', '-')} must be between {low} and {high}")
 
     failed = False
     for path in args.images:
