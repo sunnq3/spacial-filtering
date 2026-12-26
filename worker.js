@@ -30,13 +30,14 @@ def preview(path):
         img.save(buf, "PNG")
         return buf.getvalue()
 
-def run(name, data, count, edge, smooth, survive, resample, edge_percent, sigma, seed, want_source):
+def run(name, data, count, edge, smooth, survive, resample, demosaic, ccm_strength, edge_percent, sigma, seed, want_source):
     shutil.rmtree(WORK, ignore_errors=True)
     WORK.mkdir()
     path = WORK / name
     path.write_bytes(data.to_bytes())
     args = argparse.Namespace(count=count, edge=edge, smooth=smooth, survive=survive, resample=resample,
-                              edge_percent=edge_percent, sigma=sigma, quality=95,
+                              demosaic=demosaic, bayer="RGGB", ccm=None,
+                              ccm_strength=ccm_strength, edge_percent=edge_percent, sigma=sigma, quality=95,
                               seed=seed, save_mask=True)
     try:
         source = preview(path) if want_source else None
@@ -81,7 +82,7 @@ onmessage = async ({ data: job }) => {
     }
     const run = py.globals.get("run");
     const result = run(job.name, new Uint8Array(job.bytes), job.count, job.edge, job.smooth, job.survive,
-      job.resample, job.edgePercent, job.sigma, job.seed, job.wantSource);
+      job.resample, job.demosaic, job.ccmStrength, job.edgePercent, job.sigma, job.seed, job.wantSource);
     const [name, output, mask, source, edgeBlocks, survival] =
       result.toJs({ create_pyproxies: false });
     result.destroy();

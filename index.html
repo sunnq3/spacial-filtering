@@ -40,14 +40,15 @@
   .row { display: flex; justify-content: space-between; }
   output { font-variant-numeric: tabular-nums; color: var(--muted); }
   input[type=range] { width: 100%; accent-color: var(--accent); margin: 8px 0 0; height: 24px; }
-  button, .button { font: inherit; width: 100%; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--line);
+  select, button, .button { font: inherit; width: 100%; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--line);
     background: var(--panel); color: var(--text); text-align: center; text-decoration: none; cursor: pointer; }
+  select { margin-top: 6px; text-align: left; }
   #save { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; overflow-wrap: anywhere; }
   #save:not([href]) { opacity: .45; pointer-events: none; }
   #status { min-height: 3em; overflow-wrap: anywhere; }
   #status.bad { color: var(--accent); }
   .actions { display: grid; gap: 8px; margin-top: auto; }
-  :is(button, .button, input, #drop):focus-visible, #views label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+  :is(select, button, .button, input, #drop):focus-visible, #views label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
   @media (max-width: 760px) {
     body { grid-template-columns: minmax(0, 1fr); }
     main { height: 58dvh; }
@@ -93,6 +94,18 @@
   <div>
     <div class="row"><label for="resample">Resample through</label><output id="resample-out"></output></div>
     <input type="range" id="resample" min="50" max="100" step="5" value="90">
+  </div>
+  <div>
+    <label for="demosaic">Bayer mosaic, rebuilt with</label>
+    <select id="demosaic">
+      <option value="malvar">Malvar-He-Cutler</option>
+      <option value="bilinear">Bilinear</option>
+      <option value="off">Off</option>
+    </select>
+  </div>
+  <div>
+    <div class="row"><label for="ccm">Colour matrix strength</label><output id="ccm-out"></output></div>
+    <input type="range" id="ccm" min="0" max="100" step="5" value="100">
   </div>
   <div>
     <div class="row"><label for="percent">Edge coverage limit</label><output id="percent-out"></output></div>
@@ -153,7 +166,8 @@ function run() {
   worker.postMessage({
     id: ++jobId, name: image.name, bytes: image.bytes, seed: image.seed, wantSource: !urls.source,
     count: +$("count").value, edge: +$("edge").value, smooth: +$("smooth").value, survive: +$("survive").value,
-    resample: $("resample").value / 100, edgePercent: +$("percent").value, sigma: +$("sigma").value,
+    resample: $("resample").value / 100, demosaic: $("demosaic").value, ccmStrength: $("ccm").value / 100,
+    edgePercent: +$("percent").value, sigma: +$("sigma").value,
   });
 }
 
@@ -260,14 +274,16 @@ async function load(file) {
 
 const FORMAT = {
   count: (v) => v, edge: (v) => `${v}×`, smooth: (v) => (v ? `${v}×` : "Off"), survive: (v) => v,
-  resample: (v) => (v === 100 ? "Off" : `${v}%`), percent: (v) => `${v}%`, sigma: (v) => v.toFixed(1),
+  resample: (v) => (v === 100 ? "Off" : `${v}%`), ccm: (v) => (v ? `${v}%` : "Off"),
+  percent: (v) => `${v}%`, sigma: (v) => v.toFixed(1),
 };
 function labels() {
   for (const id in FORMAT) $(`${id}-out`).value = FORMAT[id](+$(id).value);
+  $("ccm").disabled = $("demosaic").value === "off";
 }
 labels();
 
-for (const id in FORMAT) {
+for (const id of [...Object.keys(FORMAT), "demosaic"]) {
   $(id).addEventListener("input", () => {
     labels();
     clearTimeout(timer);

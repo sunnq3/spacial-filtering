@@ -3,11 +3,13 @@
 
 Pipeline
   1. Resampling         scale down and back to the original size
-  2. Spatial filtering  Gaussian low-pass, Sobel gradient, high-pass residual
-  3. Logical masking    edge = (gradient is strong) AND (high-pass is strong)
-  4. DCT modification   shift a few mid-frequency luma coefficients per 8x8 block,
+  2. Camera colour      Bayer mosaic, demosaic and 3x3 colour-correction matrix,
+                        which ties fine detail in R, G and B together
+  3. Spatial filtering  Gaussian low-pass, Sobel gradient, high-pass residual
+  4. Logical masking    edge = (gradient is strong) AND (high-pass is strong)
+  5. DCT modification   shift a few mid-frequency luma coefficients per 8x8 block,
                         with one level for edge blocks and one for smooth blocks
-  5. JPEG output        saved as <name>_FILTER.jpg
+  6. JPEG output        saved as <name>_FILTER.jpg
 
 Shifts are multiples of the JPEG quantization step at --survive quality, on
 JPEG's own 8x8 grid, so recompressing at that quality doesn't round them away.
@@ -110,6 +112,97 @@ def edge_mask(gray, sigma, edge_percent, floor=0.01):
     # Smoothing the residual closes the zero crossing at the edge's centre.
     high_frequency = gaussian_blur(high, sigma) > floor / 2
     return np.logical_and(strong_gradient, high_frequency)
+
+
+# ----------------------------------------------------------- camera pipeline
+
+# Typical camera-RGB to linear-sRGB matrix. Rows sum to 1, so greys stay grey.
+CCM = [[1.60, -0.45, -0.15],
+       [-0.25, 1.55, -0.30],
+       [0.00, -0.55, 1.55]]
+
+# Demosaic kernels, named by where the missing colour's nearest samples sit
+# relative to the pixel: "cross" (green at red/blue), "row" (left and right;
+# transposed for above and below) and "diagonal" (red at blue, blue at red).
+KERNELS = {
+    "bilinear": {
+        "cross": np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]]) / 4,
+        "row": np.array([[0, 0, 0], [1, 0, 1], [0, 0, 0]]) / 2,
+        "diagonal": np.array([[1, 0, 1], [0, 0, 0], [1, 0, 1]]) / 4,
+    },
+    # Malvar, He and Cutler (2004): bilinear plus a Laplacian correction taken
+    # from the colour that was measured at the pixel.
+    "malvar": {
+        "cross": np.array([[0, 0, -1, 0, 0], [0, 0, 2, 0, 0], [-1, 2, 4, 2, -1],
+                           [0, 0, 2, 0, 0], [0, 0, -1, 0, 0]]) / 8,
+        "row": np.array([[0, 0, 0.5, 0, 0], [0, -1, 0, -1, 0], [-1, 4, 5, 4, -1],
+                         [0, -1, 0, -1, 0], [0, 0, 0.5, 0, 0]]) / 8,
+        "diagonal": np.array([[0, 0, -1.5, 0, 0], [0, 2, 0, 2, 0], [-1.5, 0, 6, 0, -1.5],
+                              [0, 2, 0, 2, 0], [0, 0, -1.5, 0, 0]]) / 8,
+    },
+}
+
+
+def convolve_2d(img, kernel):
+    """Convolve with a small symmetric kernel."""
+    r = len(kernel) // 2
+    h, w = img.shape
+    padded = np.pad(img, r, mode="reflect")          # reflect keeps Bayer order
+    out = np.zeros_like(img)
+    for y, x in np.argwhere(kernel):
+        out += float(kernel[y, x]) * padded[y:y + h, x:x + w]
+    return out
+
+
+def bayer_sites(pattern, y, x):
+    """Slices of the pixels at offset (y, x) of the 2x2 tile, and their colour."""
+    return (slice(y, None, 2), slice(x, None, 2)), "RGB".index(pattern[2 * y + x])
+
+
+def mosaic(rgb, pattern):
+    """Keep one colour per pixel, as a sensor behind a Bayer filter does."""
+    raw = np.empty(rgb.shape[:2], rgb.dtype)
+    for y, x in np.ndindex(2, 2):
+        site, colour = bayer_sites(pattern, y, x)
+        raw[site] = rgb[site][..., colour]
+    return raw
+
+
+def demosaic(raw, pattern, method):
+    """Interpolate the two missing colours at every pixel."""
+    k = KERNELS[method]
+    cross, diagonal = convolve_2d(raw, k["cross"]), convolve_2d(raw, k["diagonal"])
+    row, column = convolve_2d(raw, k["row"]), convolve_2d(raw, k["row"].T)
+    out = np.empty((*raw.shape, 3), raw.dtype)
+    for y, x in np.ndindex(2, 2):
+        site, colour = bayer_sites(pattern, y, x)
+        out[(*site, colour)] = raw[site]
+        if colour == 1:
+            beside = "RGB".index(pattern[2 * y + (1 - x)])
+            out[(*site, beside)] = row[site]
+            out[(*site, 2 - beside)] = column[site]
+        else:
+            out[(*site, 1)] = cross[site]
+            out[(*site, 2 - colour)] = diagonal[site]
+    return out
+
+
+def camera_colour(rgb, args):
+    """sRGB -> camera RGB -> Bayer mosaic -> demosaic -> CCM -> sRGB (0..255)."""
+    if args.demosaic == "off":
+        return rgb
+    # The matrix is undone before the mosaic and applied after it, so overall
+    # colours hold while interpolation errors get mixed between the channels.
+    ccm = np.eye(3) + args.ccm_strength * (np.reshape(args.ccm or CCM, (3, 3)) - np.eye(3))
+    to_camera = np.linalg.inv(ccm).T.astype(np.float32)
+    from_camera = ccm.T.astype(np.float32)
+
+    v = rgb / 255
+    linear = np.where(v <= 0.04045, v / 12.92, ((v + 0.055) / 1.055) ** 2.4)
+    raw = mosaic(linear @ to_camera, args.bayer)
+    linear = np.clip(demosaic(raw, args.bayer, args.demosaic) @ from_camera, 0, 1)
+    v = np.where(linear <= 0.0031308, linear * 12.92, 1.055 * linear ** (1 / 2.4) - 0.055)
+    return (v * 255).astype(np.float32)
 
 
 # ---------------------------------------------------------------------- DCT
@@ -232,7 +325,7 @@ def filter_file(path, args):
             opts["exif"] = exif
         img = resample(to_rgb(src), args.resample)
 
-    rgb = np.asarray(img, np.float32)
+    rgb = camera_colour(np.asarray(img, np.float32), args)
     mask = edge_mask(rgb @ LUMA / 255, args.sigma, args.edge_percent)
     edge_blocks = to_blocks(mask).mean(axis=(2, 3)) >= 1 / 16
     out, coefficients, shifts = modify_mid_band(rgb, edge_blocks, args, rng)
@@ -272,6 +365,15 @@ def main():
     p.add_argument("--resample", type=float, default=0.9,
                    help="scale to resample through before returning to full size; "
                         "1 turns it off (default 0.9)")
+    p.add_argument("--demosaic", choices=["malvar", "bilinear", "off"], default="malvar",
+                   help="interpolation after the Bayer mosaic; off skips the mosaic "
+                        "and the colour matrix (default malvar)")
+    p.add_argument("--bayer", choices=["RGGB", "BGGR", "GRBG", "GBRG"], default="RGGB",
+                   help="Bayer pattern (default RGGB)")
+    p.add_argument("--ccm-strength", type=float, default=1,
+                   help="0 is no colour matrix, 1 the full matrix (default 1)")
+    p.add_argument("--ccm", type=float, nargs=9, metavar="M",
+                   help="your own camera-to-sRGB matrix, row by row; put it after the images")
     p.add_argument("--edge-percent", type=float, default=10,
                    help="max share of pixels treated as edges (default 10)")
     p.add_argument("--sigma", type=float, default=1.0,
@@ -285,8 +387,9 @@ def main():
     if (args.sigma <= 0 or args.edge < 0 or args.smooth < 0 or not 0 < args.resample <= 1
             or not 1 <= args.count <= 9
             or not 0 <= args.edge_percent <= 100
+            or not 0 <= args.ccm_strength <= 1
             or not 1 <= args.survive <= 100 or not 1 <= args.quality <= 100):
-        p.error("need sigma > 0, levels >= 0, count in 1-9, resample in 0-1, edge-percent in 0-100, "
+        p.error("need sigma > 0, levels >= 0, count in 1-9, resample and ccm-strength in 0-1, edge-percent in 0-100, "
                 "and qualities in 1-100")
 
     failed = False
