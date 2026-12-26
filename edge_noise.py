@@ -14,8 +14,8 @@ Pipeline
   6. Layers             soft grain in five octaves, fine to coarse, made at its
                         own size, resampled up and combined in Y, Cb and Cr;
                         stronger at edges and texture, faded near black and white
-  7. Sharpness          the finest detail is scaled back to the original's level
-     and kurtosis       and the three finest layers are reshaped until they are as
+  7. Sharpness          detail of every size gets back the strength it had in
+     and kurtosis       the original, and the three finest layers are reshaped until they are as
                         heavy-tailed as in the original
   8. JPEG output        saved a few times at one quality until it settles, which
                         keeps error levels (ELA) low, as <name>_FILTER.jpg; then
@@ -243,6 +243,12 @@ def resize(planes, shape):
     return np.stack([resize(planes[..., c], shape) for c in range(planes.shape[2])], axis=-1)
 
 
+def smooth_map(plane, sigma):
+    """A blur worked out at a quarter of the size, for maps that vary slowly."""
+    small = [max(1, -(-n // 4)) for n in plane.shape]
+    return np.maximum(resize(gaussian_blur(resize(plane, small), sigma / 4), plane.shape), 0)
+
+
 def split_layers(img):
     """Laplacian pyramid: LAYERS bands, fine to coarse, then the base.
 
@@ -317,6 +323,8 @@ def remap_ranks(rgb, amount, rng, base):
         # The cap keeps pixels from jumping across gaps between two tones.
         move = np.where((cdf > 0) & (cdf < 1), np.clip(target - values, -8, 8), 0)
         moves[y, x] = np.convolve(move, np.ones(9) / 9, mode="same")
+    if base:                                         # black stays black, white stays white
+        moves *= np.clip(np.minimum(values, 255 - values) / 64, 0, 1).astype(np.float32)
 
     level = luma.astype(np.uint8)
     fy, fx = (np.arange(h) + 0.5) / tile - 0.5, (np.arange(w) + 0.5) / tile - 0.5
@@ -388,6 +396,9 @@ def relate_pixels(rgb, amount, rng):
     sign = rng.choice([-1, 1])
     share = [amount * way * np.float32(rng.uniform(0.5, 1, 3)) for way in (sign, -sign, 0.5 * rng.choice([-1, 1]))]
     coarse = [max(2, -(-n // 48)) for n in (h, w)]
+    # Flat areas only hold noise, and smearing that would draw streaks.
+    level = smooth_map(np.abs(rgb @ LUMA), 2)
+    busy = (level / (level + 2))[..., None]
     drift = [resize(rng.uniform(0.4, 1.6, coarse).astype(np.float32), (h, w)) for _ in range(3)]
     out = np.empty_like(rgb)
     for rows in strips(h, w):
@@ -396,9 +407,10 @@ def relate_pixels(rgb, amount, rng):
                   (p[2:, 2:] + p[:-2, :-2] + p[2:, :-2] + p[:-2, 2:]) / 4)
         out[rows] = rgb[rows]
         for near, part, field in zip(around, share, drift):
-            out[rows] -= near * part * field[rows][..., None]
-    rms = lambda x: np.sqrt((x**2).mean((0, 1)))
-    return out * (rms(rgb) / np.maximum(rms(out), 1e-6))
+            out[rows] -= near * (part * (field[rows][..., None] * busy[rows]))
+    rms = lambda x: np.sqrt((x[::2, ::2] ** 2).mean((0, 1)))
+    out *= rms(rgb) / np.maximum(rms(out), 1e-6)
+    return out
 
 
 def swap_patches(rgb, amount, rng, size=8):
@@ -453,17 +465,44 @@ def swap_patches(rgb, amount, rng, size=8):
     return out
 
 
+def clear_haze(layers, source, amount):
+    """Undo what makes a changed image look hazy, layer by layer.
+
+    Each layer's change is split into a part that follows the original, which is
+    lost or gained contrast, and the rest. The first is removed, so contrast is
+    exactly the original's. The rest reads as a veil in the coarse layers, so it
+    is reduced there; the fine layers keep theirs.
+    """
+    for n, (layer, original) in enumerate(zip(layers, split_layers(source))):
+        some = max(1, layer.shape[0] // 1500), max(1, layer.shape[1] // 1500)
+        a, b = (x[::some[0], ::some[1]] for x in (original, layer))
+        mean = a.mean((0, 1))
+        size = ((a - mean) ** 2).sum((0, 1))
+        follows = np.where(size > 0, ((b - a) * (a - mean)).sum((0, 1)) / np.maximum(size, 1e-6), 0).astype(np.float32)
+        keep = 1 - amount * (0, 0.1, 0.4, 0.55, 0.65, 0.75)[n]
+        new = np.empty_like(layer)
+        for rows in strips(*layer.shape[:2]):
+            a = original[rows]
+            new[rows] = a + keep * (layer[rows] - a - (a - mean) * follows)
+        if n < 3:
+            # Detail is as strong as in the original in every area, not just overall.
+            energy = lambda x: smooth_map((x @ LUMA) ** 2, 3)
+            new *= np.clip(np.sqrt((energy(original) + 1) / (energy(new) + 1)), 0.6, 1.6)[..., None]
+        layers[n] = new if amount == 1 else layer + amount * (new - layer)
+    return layers
+
+
 def layer_weights(args):
     """Strength of each detail layer, fine to coarse, then of the base."""
     return np.array(args.layers or [1] * (LAYERS + 1), np.float32)
 
 
-def change_structure(rgb, args, step):
+def change_structure(rgb, source, args, step):
     """Run every structure step inside every layer, then recombine them.
 
     A generator that reports its progress; the image is its return value.
     """
-    if not (args.rotate or args.remap or args.shift or args.swap or args.relate):
+    if not (args.rotate or args.remap or args.shift or args.swap or args.relate or args.clarity):
         return rgb
     seed = np.random.SeedSequence().entropy if args.seed is None else args.seed
     layers = split_layers(rgb)
@@ -481,6 +520,9 @@ def change_structure(rgb, args, step):
             layer = swap_patches(layer, min(1, args.swap * weight), rng[3])
             layer = relate_pixels(layer, args.relate * weight / (1 + n) ** 1.5, rng[4])
         layers[n] = layer
+    if args.clarity:
+        yield step("Clearing haze")
+        layers = clear_haze(layers, np.asarray(source, np.float32), args.clarity)
     return np.clip(join_layers(layers), 0, 255).astype(np.float32)
 
 
@@ -650,17 +692,70 @@ def sharpness(original, out):
     return 100 * b / a if a > 0.2 else None
 
 
-def match_sharpness(rgb, wanted, args):
-    """Scale the finest detail until its RMS is `wanted` times --sharpness."""
-    detail = fine_detail(rgb @ LUMA)
-    finer = fine_detail(detail)
-    # |detail + s * finer|^2 = target^2 is a quadratic in s.
-    a, b = float((finer**2).mean()), 2 * float((detail * finer).mean())
-    c = float((detail**2).mean()) - (wanted * args.sharpness) ** 2
-    if not args.sharpness or a < 1e-3:
+def fine_contrast(original, out):
+    """Percent of the original's own 2-4 px detail that is still there.
+
+    Unlike sharpness, this doesn't count texture that was added.
+    """
+    a, b = (split_layers(x.astype(np.float32) @ LUMA)[0] for x in (original, out))
+    size = float((a * a).mean())
+    return 100 * float((a * b).mean()) / size if size > 0.05 else None
+
+
+def frequencies(shape):
+    """Distance from zero frequency for every value of np.fft.rfft2."""
+    return np.hypot(np.fft.fftfreq(shape[0])[:, None], np.fft.rfftfreq(shape[1])[None]).astype(np.float32)
+
+
+# Detail sizes at which sharpness is measured, as frequencies: 32 px to 1.4 px.
+PROFILE = np.linspace(1 / 32, 0.7, 24)
+
+
+def sharpness_profile(luma):
+    """Strength of the detail at every size, coarse to fine, in any direction."""
+    taper = np.hanning(luma.shape[0] + 2)[1:-1, None] * np.hanning(luma.shape[1] + 2)[None, 1:-1]
+    power = np.abs(np.fft.rfft2((luma - luma.mean()) * taper.astype(np.float32))) ** 2
+    nearest = np.rint(np.interp(frequencies(luma.shape), PROFILE, np.arange(len(PROFILE)))).astype(int)
+    total = np.bincount(nearest.ravel(), power.ravel(), len(PROFILE))
+    count = np.bincount(nearest.ravel(), minlength=len(PROFILE))
+    return np.sqrt(total / np.maximum(count, 1) / max((taper**2).sum(), 1e-9))
+
+
+def apply_profile(luma, gains):
+    """Scale the detail of every size by its gain."""
+    def quick(n):                                    # next length that is fast to transform
+        n += 32
+        while True:
+            rest = n
+            for p in (2, 3, 5):
+                while rest % p == 0:
+                    rest //= p
+            if rest == 1:
+                return n
+            n += 1
+    h, w = luma.shape
+    padded = np.pad(luma, ((0, quick(h) - h), (0, quick(w) - w)), mode="symmetric" if min(h, w) > 1 else "edge")
+    spectrum = np.fft.rfft2(padded)
+    spectrum *= np.interp(frequencies(padded.shape), (0, *PROFILE), (1, *gains)).astype(np.float32)
+    return np.fft.irfft2(spectrum, padded.shape)[:h, :w].astype(np.float32)
+
+
+def match_sharpness(rgb, wanted, args, window):
+    """Give the image the original's sharpness profile, as it will be once saved."""
+    if not args.sharpness or min(rgb.shape[:2]) < 16:
         return rgb
-    s = (-b + np.sqrt(max(b * b - 4 * a * c, 0))) / (2 * a)
-    return rgb + np.float32(np.clip(s, -0.5, 1.5)) * finer[..., None]
+    # A setting other than 1 acts fully on detail finer than 4 px.
+    wanted = wanted * args.sharpness ** np.minimum(PROFILE * 4, 1)
+    part, gains = rgb[window], np.ones(len(PROFILE))
+    luma = part @ LUMA
+    for _ in range(3):
+        trial = part + (apply_profile(luma, gains) - luma)[..., None]
+        saved = resave(to_uint8(trial), *[args.quality] * args.settle, subsampling=SUBSAMPLING[args.chroma])
+        now = sharpness_profile(saved.astype(np.float32) @ LUMA)
+        # The small constant leaves sizes alone that hold next to nothing.
+        gains = np.clip(gains * (wanted + 0.05) / (now + 0.05), 0.5, 2)
+    luma = rgb @ LUMA
+    return rgb + (apply_profile(luma, gains) - luma)[..., None]
 
 
 def match_kurtosis(rgb, wanted, args, window):
@@ -819,9 +914,9 @@ def read_source(path):
 # Every step in order, with its rough share of the running time.
 READ = [("Reading the image", 2)]
 PREPARE = [("Resampling", 8), ("Simulating the camera", 28)] + [
-    (f"Changing layer {n + 1} of {LAYERS + 1}", share) for n, share in enumerate((35, 8, 2, 1, 1, 7))]
+    (f"Changing layer {n + 1} of {LAYERS + 1}", share) for n, share in enumerate((45, 11, 3, 1, 1, 2))] + [("Clearing haze", 35)]
 FINISH = [("Finding edges", 25), ("Adding grain 1 of 3", 16), ("Adding grain 2 of 3", 16), ("Adding grain 3 of 3", 16),
-          ("Matching kurtosis", 17), ("Saving the JPG", 9), ("Measuring the result", 22)]
+          ("Matching kurtosis", 17), ("Matching sharpness", 20), ("Saving the JPG", 9), ("Measuring the result", 22)]
 
 
 def filter_steps(path, args, cache=None):
@@ -833,7 +928,7 @@ def filter_steps(path, args, cache=None):
     """
     cache = {} if cache is None else cache
     key = (str(path), args.seed, args.resample, args.demosaic, args.bayer, args.camera,
-           args.ccm_strength, str(args.ccm), args.rotate, args.remap, args.shift, args.swap, args.relate,
+           args.ccm_strength, str(args.ccm), args.rotate, args.remap, args.shift, args.swap, args.relate, args.clarity,
            str(args.layers))
     new_file, new_base = cache.get("path") != str(path), cache.get("key") != key
     edges = (key, args.sigma, args.edge_percent)
@@ -860,7 +955,7 @@ def filter_steps(path, args, cache=None):
         base = np.asarray(resample(source, args.resample), np.float32)
         yield step("Simulating the camera")
         base = camera_colour(base, args)
-        cache["base"] = yield from change_structure(base, args, step)
+        cache["base"] = yield from change_structure(base, source, args, step)
         cache["key"] = key
     base = cache["base"]
     luma = base @ LUMA / 255
@@ -875,10 +970,11 @@ def filter_steps(path, args, cache=None):
     out, layers = yield from add_layers(base, gain, args, seed, window, step, cache)
     yield step("Matching kurtosis")
     if "wanted" not in cache:
-        cache["sharpness"] = float(np.sqrt(np.mean(fine_detail(np.asarray(source, np.float32) @ LUMA) ** 2)))
+        cache["profile"] = sharpness_profile(np.asarray(source)[window].astype(np.float32) @ LUMA)
         cache["wanted"] = [kurtosis(band) for band in split_layers(np.asarray(source, np.float32) @ LUMA)[:3]]
-    out = match_sharpness(out, cache["sharpness"], args)
-    out = to_uint8(match_kurtosis(out, cache["wanted"], args, window))
+    out = match_kurtosis(out, cache["wanted"], args, window)
+    yield step("Matching sharpness")
+    out = to_uint8(match_sharpness(out, cache["profile"], args, window))
 
     yield step("Saving the JPG")
     out = resave(out, *[args.quality] * (args.settle - 1), subsampling=SUBSAMPLING[args.chroma])
@@ -899,6 +995,9 @@ def filter_steps(path, args, cache=None):
              "ela": [[error_level(x, q) for x in (original, final)] for q in (95, 90)],
              "kurtosis": list(zip(*fine)),
              "sharpness": sharpness(original, final),
+             "contrast": fine_contrast(original, final),
+             "profile": [float(100 * b / a) if a > 0.2 else None for a, b in zip(
+                 cache["profile"], sharpness_profile(final.astype(np.float32) @ LUMA))],
              "layer_change": layer_change(original, final),
              "map": to_uint8(255 * gain / max(args.edge, args.smooth, 1e-6))}
     kept = "no change applied" if overall is None else (
@@ -913,6 +1012,10 @@ def filter_steps(path, args, cache=None):
     if args.verbose:
         if stats["sharpness"]:
             print(f"  sharpness: {stats['sharpness']:.0f}% of the original")
+        if stats["contrast"]:
+            sizes = [f"{v:.0f}" for v in stats["profile"] if v]
+            print(f"  detail strength, coarse to fine, in % of the original: {' '.join(sizes)}")
+            print(f"  fine contrast: {stats['contrast']:.0f}% of the original")
         names = ("channel covariance", "co-occurrence (GLCM)", "gradient covariance", "local tones",
                  "neighbour correlation", "pixel pairs")
         units = ("%", "%", "%", " levels", " points", "%")
@@ -993,6 +1096,8 @@ def main():
     p.add_argument("--relate", type=float, default=0.5,
                    help="how far to change the correlation between neighbouring pixels "
                         "in every layer, 0-1 (default 0.5)")
+    p.add_argument("--clarity", type=float, default=1,
+                   help="how far to undo haze: lost contrast and coarse blotches, 0-1 (default 1)")
     p.add_argument("--edge-percent", type=float, default=10,
                    help="max share of pixels treated as edges (default 10)")
     p.add_argument("--sigma", type=float, default=1.0,
@@ -1016,7 +1121,7 @@ def main():
     args = p.parse_args()
     limits = {"strength": (0, 20), "balance": (-1, 1), "colour": (0, 5), "edge": (0, 10),
               "smooth": (0, 10), "test_quality": (1, 100), "quality": (1, 100), "settle": (1, 10), "kurtosis": (0, 1),
-              "resample": (0.1, 2), "relate": (0, 1), "sharpness": (0, 2), "camera": (0, 1), "ccm_strength": (0, 1),
+              "resample": (0.1, 2), "relate": (0, 1), "clarity": (0, 1), "sharpness": (0, 2), "camera": (0, 1), "ccm_strength": (0, 1),
               "rotate": (-20, 20), "remap": (0, 0.3), "shift": (0, 1), "swap": (0, 1),
               "edge_percent": (0, 100), "sigma": (0.1, 20)}
     for name, (low, high) in limits.items():

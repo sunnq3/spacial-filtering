@@ -54,7 +54,11 @@ small { color: var(--muted); font-size: 12px; line-height: 1.35; display: block;
 #mixer td:nth-child(2) { width: 34%; }
 #mixer td:nth-child(n+4) { width: 15%; background: linear-gradient(var(--bar) 0 0) 0 50% / var(--v, 0%) 16px no-repeat; background-clip: padding-box; border-right: 6px solid transparent; }
 #mixer small { padding: 4px 10px 8px; }
-#hist { display: block; width: calc(100% - 20px); height: 84px; margin: 8px 10px 4px; background: var(--well); }
+h3 { margin: 12px 10px 0; font-size: 12px; font-weight: 400; color: var(--muted); }
+.axis { display: flex; justify-content: space-between; padding: 0 10px 8px; font-size: 12px; color: var(--muted); }
+#hist { height: 84px; }
+#profile { height: 64px; }
+#hist, #profile { display: block; width: calc(100% - 20px); margin: 8px 10px 4px; background: var(--well); }
 .key { display: inline-block; width: 9px; height: 9px; margin-right: 6px; background: #6f6885; }
 .key.b { background: var(--accent); }
 

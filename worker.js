@@ -50,7 +50,7 @@ def run(name, data, options, want_source):
         saved, stats = yield from edge_noise.filter_steps(path, args, cache)
         return (saved.name, saved.read_bytes(), source, jpeg(stats["map"]),
                 stats["survival"], stats["layers"], stats["similarity"], stats["structure"],
-                stats["layer_change"], stats["ela"], stats["kurtosis"], stats["sharpness"])
+                stats["layer_change"], stats["ela"], stats["kurtosis"], stats["sharpness"], stats["contrast"], stats["profile"])
     finally:
         shutil.rmtree(WORK, ignore_errors=True)
 `;
@@ -120,11 +120,11 @@ async function handle(job) {
       await pause();
       if (job.id !== newest) return;
     }
-    const [name, output, source, map, survival, layers, similarity, structure, layerChange, ela, kurtosis, sharpness] =
+    const [name, output, source, map, survival, layers, similarity, structure, layerChange, ela, kurtosis, sharpness, contrast, profile] =
       next.value.toJs({ create_pyproxies: false });
     next.value.destroy();
     postMessage({ type: "done", id: job.id, name, output, source, map,
-      survival, layers, similarity, structure, layerChange, ela, kurtosis, sharpness, quality: job.options.test_quality });
+      survival, layers, similarity, structure, layerChange, ela, kurtosis, sharpness, contrast, profile, quality: job.options.test_quality });
   } catch (e) {
     postMessage({ type: "error", id: job.id, message: reason(e) });
   } finally {

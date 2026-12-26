@@ -15,9 +15,9 @@ const FORMAT = {
   rotate: (v) => (v ? `${v}°` : "Off"), remap: percent, shift: (v) => (v ? `${v} px` : "Off"), swap: percent,
   resample: (v) => (v === 100 ? "Off" : `${v}%`), camera: percent, ccm_strength: percent,
   edge_percent: (v) => `${v}%`, sigma: (v) => v.toFixed(1),
-  relate: percent, sharpness: (v) => `${v}%`, quality: String, settle: String, kurtosis: percent,
+  relate: percent, clarity: percent, sharpness: (v) => `${v}%`, quality: String, settle: String, kurtosis: percent,
 };
-const PERCENT = new Set(["relate", "sharpness", "kurtosis", "remap", "swap", "resample", "camera", "ccm_strength"]);
+const PERCENT = new Set(["relate", "clarity", "sharpness", "kurtosis", "remap", "swap", "resample", "camera", "ccm_strength"]);
 const layerIds = Array.from({ length: LAYERS }, (_, i) => `layer${i}`);
 
 function paintSlider(el) {
@@ -33,7 +33,7 @@ function labels() {
 
 // -------------------------------------------------------------- worker
 
-const worker = new Worker("worker.js?v=15", { type: "module" });
+const worker = new Worker("worker.js?v=18", { type: "module" });
 let engine = null;                // how far loading the engine has come
 let image = null;                 // { name, bytes, seed, decoded }
 let last = null;                  // previous scores, to show what a slider did
@@ -190,6 +190,8 @@ function clearResults() {
   $("structure").replaceChildren();
   $("forensics").replaceChildren();
   $("hist").width = 0;
+  profile = null;
+  paintProfile();
 }
 
 function showResults(m) {
@@ -199,6 +201,8 @@ function showResults(m) {
   $("similarity").textContent = `${Math.round(m.similarity)}%`;
   delta("survival-delta", m.survival ?? 0, last?.survival);
   delta("similarity-delta", m.similarity, last?.similarity);
+  profile = m.profile;
+  paintProfile();
   $("sharp").textContent = m.sharpness ? `${Math.round(m.sharpness)}%` : "–";
   delta("sharp-delta", m.sharpness ?? 0, last?.sharpness);
   last = { survival: m.survival ?? 0, similarity: m.similarity, sharpness: m.sharpness ?? 0 };
@@ -212,8 +216,9 @@ function showResults(m) {
   fillTable("structure", ["Channel covariance", "Co-occurrence", "Gradient covariance", "Local tones",
     "Neighbour pixels", "Pixel pairs"], m.structure,
     (v, i) => v.toFixed(1) + (["%", "%", "%", " lv", " pt", "%"][i]));
-  fillTable("forensics", ["ELA at 95", "ELA at 90", "Kurtosis 2–4 px", "Kurtosis 4–8 px", "Kurtosis 8–16 px"],
-    [...m.ela, ...m.kurtosis], (v, i) => v.toFixed(i < 2 ? 2 : 1));
+  fillTable("forensics", ["ELA at 95", "ELA at 90", "Kurtosis 2–4 px", "Kurtosis 4–8 px", "Kurtosis 8–16 px", "Fine contrast"],
+    [...m.ela, ...m.kurtosis, [m.contrast ? 100 : null, m.contrast]],
+    (v, i) => (i === 5 ? `${Math.round(v)}%` : v.toFixed(i < 2 ? 2 : 1)));
   const seconds = ((performance.now() - started) / 1000).toFixed(1);
   say(none ? "No grain applied. Raise Strength, Edges or Smooth areas. Pure black and white are left alone."
     : `Done in ${seconds} s`);
@@ -348,6 +353,28 @@ function paintHistogram() {
   }
 }
 
+// Detail strength per size: the middle line is the original, the edges 50% off.
+let profile = null;
+function paintProfile() {
+  const canvas = $("profile"), dpr = devicePixelRatio;
+  const w = (canvas.width = canvas.clientWidth * dpr), h = (canvas.height = canvas.clientHeight * dpr);
+  const known = profile?.filter((v) => v !== null && v !== undefined) || [];
+  $("profile-range").textContent = known.length
+    ? `${Math.round(Math.min(...known))}–${Math.round(Math.max(...known))}% of original` : "";
+  if (!known.length) return;
+  const g = canvas.getContext("2d");
+  g.fillStyle = "#6f6885";
+  g.fillRect(0, h / 2 - dpr / 2, w, dpr);
+  g.strokeStyle = "#a78bfa";
+  g.lineWidth = 2 * dpr;
+  g.beginPath();
+  profile.forEach((v, i) => {
+    if (v === null || v === undefined) return;
+    g.lineTo((i * w) / (profile.length - 1), h / 2 - (Math.max(-50, Math.min(50, v - 100)) / 50) * (h / 2 - 2 * dpr));
+  });
+  g.stroke();
+}
+
 // -------------------------------------------- linked windows: zoom and pan
 
 let probe = null;                 // image point under the pointer
@@ -474,7 +501,7 @@ $("zoom-in").addEventListener("click", () => zoomTo(view.scale * 1.5));
 $("zoom-out").addEventListener("click", () => zoomTo(view.scale / 1.5));
 $("fit").addEventListener("click", fit);
 $("actual").addEventListener("click", actual);
-new ResizeObserver(() => { view.fitted ? fit() : draw(); paintHistogram(); }).observe($("windows"));
+new ResizeObserver(() => { view.fitted ? fit() : draw(); paintHistogram(); paintProfile(); }).observe($("windows"));
 
 // ------------------------------------------------------------- loading
 

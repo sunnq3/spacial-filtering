@@ -7,7 +7,7 @@
 <meta name="description" content="Hide tiny changes in every frequency layer of an image, in your browser.">
 <meta name="theme-color" content="#15121d">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M2 4h12M2 8h8M2 12h4' stroke='%23a78bfa' stroke-width='2.5'/></svg>">
-<link rel="stylesheet" href="style.css?v=15">
+<link rel="stylesheet" href="style.css?v=18">
 </head>
 <body>
 <header id="bar">
@@ -69,6 +69,9 @@
           <tr><th scope="row"><i class="key b"></i>Filtered</th><td id="mean-b">–</td><td id="std-b">–</td></tr>
         </tbody>
       </table>
+      <h3>Sharpness by detail size</h3>
+      <canvas id="profile" aria-label="Detail strength compared with the original, from coarse to fine"></canvas>
+      <div class="axis"><span>32 px</span><span id="profile-range"></span><span>1.4 px</span></div>
     </section>
     <section class="panel" id="stats">
       <h2>Statistics</h2>
@@ -136,9 +139,12 @@
     <section class="panel">
       <h2>Output</h2>
       <div class="ctls">
+      <div class="ctl"><label for="clarity">Clarity</label><output id="clarity-out" for="clarity"></output>
+        <input type="range" id="clarity" min="0" max="100" step="5" value="100" aria-describedby="clarity-hint">
+        <small id="clarity-hint">Higher removes haze by restoring contrast and calming coarse blotches. Lower lets colours and tones move further.</small></div>
       <div class="ctl"><label for="sharpness">Sharpness</label><output id="sharpness-out" for="sharpness"></output>
         <input type="range" id="sharpness" min="50" max="150" step="5" value="100" aria-describedby="sharpness-hint">
-        <small id="sharpness-hint">Compared with the original. 100% matches it, higher is crisper, lower is softer.</small></div>
+        <small id="sharpness-hint">100% copies the original’s sharpness at every detail size, measured before anything changes. Higher is crisper, lower is softer.</small></div>
       <div class="ctl"><label for="quality">Saved JPG quality</label><output id="quality-out" for="quality"></output>
         <input type="range" id="quality" min="75" max="98" step="1" value="90" aria-describedby="quality-hint">
         <small id="quality-hint">ELA is lowest when a tool tests at this same quality. Lower makes smaller files with less fine detail.</small></div>
@@ -183,6 +189,6 @@
   <span id="probe"></span>
   <span id="info"></span>
 </footer>
-<script type="module" src="app.js?v=15"></script>
+<script type="module" src="app.js?v=18"></script>
 </body>
 </html>
