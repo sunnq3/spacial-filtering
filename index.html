@@ -7,7 +7,7 @@
 <meta name="description" content="Hide tiny changes in every frequency layer of an image, in your browser.">
 <meta name="theme-color" content="#15121d">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M2 4h12M2 8h8M2 12h4' stroke='%23a78bfa' stroke-width='2.5'/></svg>">
-<link rel="stylesheet" href="style.css?v=8">
+<link rel="stylesheet" href="style.css?v=9">
 </head>
 <body>
 <header id="bar">
@@ -31,7 +31,7 @@
     <figure class="win"><figcaption>Original</figcaption><canvas id="c-source" tabindex="0" aria-label="Original image"></canvas></figure>
     <figure class="win"><figcaption>Filtered</figcaption><canvas id="c-output" tabindex="0" aria-label="Filtered image"></canvas></figure>
     <figure class="win"><figcaption>
-        <select id="third" aria-label="Third window"><option value="diff">Difference</option><option value="map">Strength map</option></select>
+        <select id="third" aria-label="Third window"><option value="diff">Difference</option><option value="ela">ELA</option><option value="map">Strength map</option></select>
         <label id="gain-label">×<input type="range" id="gain" min="1" max="40" value="10" aria-label="Difference amplification"><output id="gain-out" for="gain">10</output></label>
         <select id="lut" aria-label="Difference colours"><option value="violet">Violet</option><option value="fire">Fire</option><option value="signed">Signed RGB</option></select>
       </figcaption><canvas id="c-third" tabindex="0" aria-label="Difference between original and filtered"></canvas></figure>
@@ -66,10 +66,14 @@
       </table>
     </section>
     <section class="panel" id="stats">
-      <h2>Moved from original</h2>
+      <h2>Statistics</h2>
       <table>
-        <thead><tr><th scope="col">Statistic</th><th scope="col">Saved</th><th scope="col">Re-saved</th></tr></thead>
+        <thead><tr><th scope="col">Moved from original</th><th scope="col">Saved</th><th scope="col">Re-saved</th></tr></thead>
         <tbody id="structure"></tbody>
+      </table>
+      <table>
+        <thead><tr><th scope="col">Error and noise</th><th scope="col">Original</th><th scope="col">Filtered</th></tr></thead>
+        <tbody id="forensics"></tbody>
       </table>
     </section>
   </div>
@@ -121,6 +125,20 @@
       </div>
     </section>
     <section class="panel">
+      <h2>Output</h2>
+      <div class="ctls">
+      <div class="ctl"><label for="quality">Saved JPG quality</label><output id="quality-out" for="quality"></output>
+        <input type="range" id="quality" min="75" max="98" step="1" value="90" aria-describedby="quality-hint">
+        <small id="quality-hint">ELA is lowest when a tool tests at this same quality. Lower makes smaller files with less fine detail.</small></div>
+      <div class="ctl"><label for="settle">Settling saves</label><output id="settle-out" for="settle"></output>
+        <input type="range" id="settle" min="1" max="6" step="1" value="3" aria-describedby="settle-hint">
+        <small id="settle-hint">Saves this many times until the JPG stops changing. Higher lowers ELA.</small></div>
+      <div class="ctl"><label for="kurtosis">Kurtosis match</label><output id="kurtosis-out" for="kurtosis"></output>
+        <input type="range" id="kurtosis" min="0" max="100" step="5" value="100" aria-describedby="kurtosis-hint">
+        <small id="kurtosis-hint">Higher brings fine-detail kurtosis back to the original, which also restores sharpness lost in resampling.</small></div>
+      </div>
+    </section>
+    <section class="panel">
       <h2>Resampling and camera</h2>
       <div class="ctls">
       <div class="ctl"><label for="resample">Resample through</label><output id="resample-out" for="resample"></output>
@@ -150,6 +168,6 @@
   <span id="probe"></span>
   <span id="info"></span>
 </footer>
-<script type="module" src="app.js?v=7"></script>
+<script type="module" src="app.js?v=9"></script>
 </body>
 </html>

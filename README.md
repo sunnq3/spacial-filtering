@@ -13,7 +13,10 @@ always saves the result as `<name>_FILTER.jpg`.
    edge mask decide how strongly each pixel may change.
 4. Soft grain is made in five layers, from 2-4 px to 32-64 px detail. Each is
    resampled to full size, and all are combined in Y, Cb and Cr.
-5. The JPG is re-saved in memory at lower quality to measure how much of every
+5. The three finest layers are reshaped so their kurtosis matches the original.
+6. The JPG is saved three times at quality 90 with 4:2:0 colour, so it barely
+   changes when saved again. That keeps error level analysis (ELA) low.
+7. The JPG is re-saved in memory at lower quality to measure how much of every
    layer is left, and how far channel covariance, GLCM co-occurrence, gradient
    covariance and local tones moved from the original.
 
@@ -39,6 +42,7 @@ To run it locally: `python -m http.server`, then open http://localhost:8000
 - `--colour 0.4`, `--edge 2` and `--smooth 0.6` set where the change goes
 - `--layers 1 1 1 1 1 1` scales everything per layer, fine to coarse, then the base
 - `--rotate 2`, `--remap 0.04`, `--shift 0.3` and `--swap 0.5` set the structure steps
+- `--quality 90`, `--settle 3` and `--kurtosis 1` control the output file
 - `--test-quality 75` sets the JPEG quality used to measure survival
 - `--camera 0.3`, `--demosaic`, `--bayer`, `--ccm-strength` and `--ccm` control the
   camera step, and `--resample 0.9` the resampling

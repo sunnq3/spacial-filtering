@@ -13,7 +13,10 @@ Pipeline
   6. Layers             soft grain in five octaves, fine to coarse, made at its
                         own size, resampled up and combined in Y, Cb and Cr;
                         stronger at edges and texture, faded near black and white
-  7. JPEG output        saved as <name>_FILTER.jpg, then re-saved in memory at
+  7. Kurtosis           the three finest layers are reshaped until they are as
+                        heavy-tailed as in the original
+  8. JPEG output        saved a few times at one quality until it settles, which
+                        keeps error levels (ELA) low, as <name>_FILTER.jpg; then re-saved in memory at
                         --test-quality to measure how much of each layer is left
 
     python edge_noise.py photo.png            ->  photo_FILTER.jpg
@@ -461,20 +464,33 @@ def to_uint8(rgb):
 
 
 def resave(pixels, *qualities):
-    """Pixels after saving as JPEG once per quality, as float YCbCr planes."""
-    img = Image.fromarray(pixels)
-    for i, quality in enumerate(qualities):
+    """Pixels after saving as JPEG once per quality, with the usual 4:2:0."""
+    for quality in qualities:
         buf = io.BytesIO()
-        # The first save matches the output file; later ones use the usual 4:2:0.
-        img.save(buf, "JPEG", quality=quality, subsampling=0 if i == 0 else 2)
-        img = Image.open(buf).convert("RGB")
-    return np.asarray(img.convert("YCbCr"), np.float32).transpose(2, 0, 1)
+        Image.fromarray(pixels).save(buf, "JPEG", quality=quality, subsampling=2)
+        pixels = np.asarray(Image.open(buf).convert("RGB"))
+    return pixels
 
 
-def survival(before, after, layers, args):
+def error_level(pixels, quality):
+    """ELA: mean change per channel, in levels, when saved again at `quality`."""
+    return float(np.abs(pixels.astype(np.int16) - resave(pixels, quality).astype(np.int16)).mean())
+
+
+def kurtosis(x):
+    """3 for Gaussian noise; natural fine detail is far higher. None if flat."""
+    x = x.astype(np.float64) - x.mean()
+    variance = (x**2).mean()
+    return float((x**4).mean() / variance**2) if variance > 0.05 else None
+
+
+def survival(before, settled, layers, args):
     """Percent of the change left after a re-save: (overall, per layer)."""
-    left = (resave(after, args.quality, args.test_quality)
-            - resave(before, args.quality, args.test_quality))
+    def planes(pixels, *qualities):
+        img = Image.fromarray(resave(pixels, *qualities)).convert("YCbCr")
+        return np.asarray(img, np.float32).transpose(2, 0, 1)
+    left = (planes(settled, args.test_quality)
+            - planes(before, *[args.quality] * args.settle, args.test_quality))
     # Projecting onto each layer finds how much of it is still in the picture.
     found = np.einsum("chw,lchw->lc", left, layers, dtype=np.float64)
     made = np.einsum("lchw,lchw->lc", layers, layers, dtype=np.float64)
@@ -513,18 +529,55 @@ def moved(before, after):
             relative(before[2], after[2]), float(np.abs(before[3] - after[3]).mean())]
 
 
+def match_kurtosis(rgb, source, args, window, bands=3):
+    """Reshape the finest layers so their kurtosis matches the original's.
+
+    Every value x becomes sign(x) * |x|**p, rescaled to the same RMS. A power
+    above 1 sharpens strong detail against weak detail and raises kurtosis.
+    """
+    if not args.kurtosis:
+        return rgb
+    luma = rgb @ LUMA
+    layers = split_layers(luma)
+    wanted = [kurtosis(band) for band in split_layers(np.asarray(source, np.float32) @ LUMA)[:bands]]
+    samples = [band.ravel()[::max(1, band.size // 1_000_000)] for band in layers[:bands]]
+
+    def reshape(x, power):
+        y = np.sign(x) * np.abs(x) ** power
+        return y * np.sqrt(np.mean(x**2) / max(np.mean(y**2), 1e-12))
+
+    def solve(x, target):
+        low, high = 0.7, 1.5
+        for _ in range(14):
+            middle = (low + high) / 2
+            low, high = (middle, high) if kurtosis(reshape(x, middle)) < target else (low, middle)
+        return 1 + args.kurtosis * ((low + high) / 2 - 1)
+
+    def apply(powers):
+        new = [reshape(band, p) if p != 1 else band for band, p in zip(layers, powers)]
+        return rgb + (join_layers(new + layers[bands:]) - luma)[..., None]
+
+    usable = [k is not None and kurtosis(x) is not None for k, x in zip(wanted, samples)]
+    powers = [solve(x, k) if ok else 1 for x, k, ok in zip(samples, wanted, usable)]
+    out = apply(powers)
+    # Saving as JPEG shifts kurtosis a little, so aim off by that much.
+    part = out[window]
+    saved = resave(to_uint8(part), *[args.quality] * args.settle).astype(np.float32)
+    before, after = (split_layers(x @ LUMA)[:bands] for x in (part, saved))
+    for n in range(bands):
+        a, b = kurtosis(before[n]), kurtosis(after[n])
+        if usable[n] and a and b:
+            powers[n] = solve(samples[n], wanted[n] * np.clip(a / b, 0.7, 1.4))
+    return apply(powers)
+
+
 def structure_change(original, out, args):
     """Each statistic's move from the original, as saved and after a re-save."""
-    def load(pixels, *qualities):
-        for quality in qualities:
-            buf = io.BytesIO()
-            Image.fromarray(pixels).save(buf, "JPEG", quality=quality)
-            pixels = np.asarray(Image.open(buf).convert("RGB"))
-        return statistics(pixels)
+    load = lambda pixels, *qualities: statistics(resave(pixels, *qualities))
     q = args.test_quality
     # Re-saving both sides leaves out what JPEG itself would have changed.
-    return list(zip(moved(load(original), load(out, args.quality)),
-                    moved(load(original, q), load(out, args.quality, q))))
+    return list(zip(moved(load(original), load(out)),
+                    moved(load(original, q), load(out, q))))
 
 
 def layer_change(original, out):
@@ -617,19 +670,25 @@ def filter_file(path, args, cache=None):
     gain = strength_map(luma, edge_mask(luma, args.sigma, args.edge_percent), args)
     window = centre_window(gain.shape)
     out, layers = add_layers(base, gain, args, rng, window)
-    out = to_uint8(out)
+    out = to_uint8(match_kurtosis(out, source, args, window))
 
+    out = resave(out, *[args.quality] * (args.settle - 1))
     buf = io.BytesIO()
-    Image.fromarray(out).save(buf, "JPEG", quality=args.quality, subsampling=0, **opts)
+    Image.fromarray(out).save(buf, "JPEG", quality=args.quality, subsampling=2, **opts)
     saved = path.with_name(f"{path.stem}_FILTER.jpg")
     saved.write_bytes(buf.getvalue())
 
-    overall, table = survival(to_uint8(base[window]), out[window], layers, args)
-    original = np.asarray(source, np.float32)[window]
+    final = np.asarray(Image.open(buf).convert("RGB"))[window]
+    original = np.asarray(source)[window]
+    overall, table = survival(to_uint8(base[window]), final, layers, args)
+    fine = [[kurtosis(band) for band in split_layers(x.astype(np.float32) @ LUMA)[:3]]
+            for x in (original, final)]
     stats = {"survival": overall, "layers": table,
-             "similarity": similarity(original @ LUMA, out[window].astype(np.float32) @ LUMA),
-             "structure": structure_change(np.asarray(source)[window], out[window], args),
-             "layer_change": layer_change(original, out[window]),
+             "similarity": similarity(original.astype(np.float32) @ LUMA, final.astype(np.float32) @ LUMA),
+             "structure": structure_change(original, final, args),
+             "ela": [[error_level(x, q) for x in (original, final)] for q in (95, 90)],
+             "kurtosis": list(zip(*fine)),
+             "layer_change": layer_change(original, final),
              "map": to_uint8(255 * gain / max(args.edge, args.smooth, 1e-6))}
     kept = "no change applied" if overall is None else (
         f"{overall:.0f}% survives JPEG quality {args.test_quality}")
@@ -645,6 +704,11 @@ def filter_file(path, args, cache=None):
         for name, unit, (now, later) in zip(names, ("%", "%", "%", " levels"), stats["structure"]):
             if now is not None and later is not None:
                 print(f"  {name} moved {now:.1f}{unit}, after the re-save {later:.1f}{unit}")
+        for quality, (before, after) in zip((95, 90), stats["ela"]):
+            print(f"  error level (ELA {quality}): original {before:.2f}, output {after:.2f}")
+        for octave, (before, after) in enumerate(stats["kurtosis"]):
+            if before and after:
+                print(f"  kurtosis {2 << octave}-{4 << octave} px: original {before:.1f}, output {after:.1f}")
     if args.save_mask:
         mask_path = path.with_name(f"{path.stem}_MASK.png")
         Image.fromarray(stats["map"]).save(mask_path)
@@ -697,8 +761,12 @@ def main():
                    help="max share of pixels treated as edges (default 10)")
     p.add_argument("--sigma", type=float, default=1.0,
                    help="Gaussian sigma; higher ignores finer detail (default 1.0)")
-    p.add_argument("--quality", type=int, default=95,
-                   help="JPEG quality of the output file (default 95)")
+    p.add_argument("--kurtosis", type=float, default=1,
+                   help="how far to restore the original kurtosis, 0-1 (default 1)")
+    p.add_argument("--quality", type=int, default=90,
+                   help="JPEG quality of the output file (default 90)")
+    p.add_argument("--settle", type=int, default=3,
+                   help="how often to save at that quality; more lowers ELA (default 3)")
     p.add_argument("--seed", type=int, help="make the pattern repeatable")
     p.add_argument("--save-mask", action="store_true",
                    help="also write the strength map as <name>_MASK.png")
@@ -706,7 +774,7 @@ def main():
                    help="also print how much of each layer survives")
     args = p.parse_args()
     limits = {"strength": (0, 20), "balance": (-1, 1), "colour": (0, 5), "edge": (0, 10),
-              "smooth": (0, 10), "test_quality": (1, 100), "quality": (1, 100),
+              "smooth": (0, 10), "test_quality": (1, 100), "quality": (1, 100), "settle": (1, 10), "kurtosis": (0, 1),
               "resample": (0.1, 1), "camera": (0, 1), "ccm_strength": (0, 1),
               "rotate": (-20, 20), "remap": (0, 0.3), "shift": (0, 1), "swap": (0, 1),
               "edge_percent": (0, 100), "sigma": (0.1, 20)}

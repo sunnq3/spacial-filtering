@@ -15,8 +15,9 @@ const FORMAT = {
   rotate: (v) => (v ? `${v}°` : "Off"), remap: percent, shift: (v) => (v ? `${v} px` : "Off"), swap: percent,
   resample: (v) => (v === 100 ? "Off" : `${v}%`), camera: percent, ccm_strength: percent,
   edge_percent: (v) => `${v}%`, sigma: (v) => v.toFixed(1),
+  quality: String, settle: String, kurtosis: percent,
 };
-const PERCENT = new Set(["remap", "swap", "resample", "camera", "ccm_strength"]);
+const PERCENT = new Set(["kurtosis", "remap", "swap", "resample", "camera", "ccm_strength"]);
 const layerIds = Array.from({ length: LAYERS }, (_, i) => `layer${i}`);
 
 function paintSlider(el) {
@@ -32,7 +33,7 @@ function labels() {
 
 // -------------------------------------------------------------- worker
 
-const worker = new Worker("worker.js?v=7", { type: "module" });
+const worker = new Worker("worker.js?v=9", { type: "module" });
 let image = null;                 // { name, bytes, seed, decoded }
 let last = null;                  // previous scores, to show what a slider did
 let sourceBlob = null, saveUrl = null;
@@ -116,6 +117,21 @@ function cell(id, value, text, width) {
   $(id).style.setProperty("--v", `${Math.min(100, width(value || 0))}%`);
 }
 
+function fillTable(id, names, rows, text) {
+  $(id).replaceChildren(...rows.map((row, i) => {
+    const tr = document.createElement("tr");
+    const th = document.createElement("th");
+    th.scope = "row";
+    th.textContent = names[i];
+    tr.append(th, ...row.map((v) => {
+      const td = document.createElement("td");
+      td.textContent = v === undefined || v === null ? "–" : text(v, i);
+      return td;
+    }));
+    return tr;
+  }));
+}
+
 function clearResults() {
   last = null;
   for (const id of ["survival", "similarity", "mean-a", "std-a", "mean-b", "std-b"]) $(id).textContent = "–";
@@ -124,6 +140,7 @@ function clearResults() {
     for (const id of ["change", "luma", "colour"]) cell(id + i, null, String, () => 0);
   }
   $("structure").replaceChildren();
+  $("forensics").replaceChildren();
   $("hist").width = 0;
 }
 
@@ -142,19 +159,10 @@ function showResults(m) {
     cell(`luma${i}`, luma, (v) => `${Math.round(v)}%`, (v) => v);
     cell(`colour${i}`, colour, (v) => `${Math.round(v)}%`, (v) => v);
   }
-  const names = ["Channel covariance", "Co-occurrence", "Gradient covariance", "Local tones"];
-  $("structure").replaceChildren(...m.structure.map((row, i) => {
-    const tr = document.createElement("tr");
-    const th = document.createElement("th");
-    th.scope = "row";
-    th.textContent = names[i];
-    tr.append(th, ...row.map((v) => {
-      const td = document.createElement("td");
-      td.textContent = v === undefined || v === null ? "–" : i === 3 ? `${v.toFixed(1)} lv` : `${v.toFixed(1)}%`;
-      return td;
-    }));
-    return tr;
-  }));
+  fillTable("structure", ["Channel covariance", "Co-occurrence", "Gradient covariance", "Local tones"], m.structure,
+    (v, i) => (i === 3 ? `${v.toFixed(1)} lv` : `${v.toFixed(1)}%`));
+  fillTable("forensics", ["ELA at 95", "ELA at 90", "Kurtosis 2–4 px", "Kurtosis 4–8 px", "Kurtosis 8–16 px"],
+    [...m.ela, ...m.kurtosis], (v, i) => v.toFixed(i < 2 ? 2 : 1));
   const seconds = ((performance.now() - started) / 1000).toFixed(1);
   say(none ? "No grain applied. Raise Strength, Edges or Smooth areas. Pure black and white are left alone."
     : `Done in ${seconds} s`);
@@ -162,7 +170,7 @@ function showResults(m) {
 
 // -------------------------------------------------------------- images
 
-const views = { source: null, output: null, map: null, third: null };
+const views = { source: null, output: null, map: null, ela: null, third: null };
 const canvases = { source: $("c-source"), output: $("c-output"), third: $("c-third") };
 let view = { scale: 1, x: 0, y: 0, fitted: true };   // x, y: image point at the window centre
 
@@ -211,13 +219,26 @@ function lut(stops) {
   return table;
 }
 
-function paintThird() {
-  const isMap = $("third").value === "map";
+// The filtered image as the browser saves it again at quality 90.
+async function resaved() {
+  const from = views.output;
+  if (!from.again) {
+    const blob = await new Promise((done) => from.toBlob(done, "image/jpeg", 0.9));
+    from.again = await pixels(blob, [from.width, from.height]);
+  }
+  return from === views.output ? from.again : null;
+}
+
+async function paintThird() {
+  const kindOfView = $("third").value, isMap = kindOfView === "map", isEla = kindOfView === "ela";
   $("gain-label").hidden = $("lut").hidden = isMap;
-  canvases.third.setAttribute("aria-label", isMap ? "Strength map" : "Difference between original and filtered");
+  canvases.third.setAttribute("aria-label", isMap ? "Strength map"
+    : isEla ? "Error level of the filtered image" : "Difference between original and filtered");
   if (!views.output) return;
-  if (isMap) { views.third = views.map; return; }
-  const { width, height, data: a } = views.source, b = views.output.data;
+  if (isMap) { views.third = views.map; draw(); return; }
+  const other = isEla ? await resaved() : views.output;
+  if (!other || $("third").value !== kindOfView) return;
+  const { width, height, data: a } = isEla ? views.output : views.source, b = other.data;
   const gain = +$("gain").value, kind = $("lut").value;
   const table = kind === "signed" ? null : lut(LUTS[kind]);
   const canvas = document.createElement("canvas");
@@ -238,6 +259,7 @@ function paintThird() {
   }
   g.putImageData(out, 0, 0);
   views.third = canvas;
+  draw();
 }
 
 function histogram(data) {
@@ -497,7 +519,6 @@ for (const id of ["third", "lut", "gain"]) {
     $("gain-out").value = $("gain").value;
     paintSlider($("gain"));
     paintThird();
-    draw();
   });
 }
 labels();

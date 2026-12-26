@@ -44,14 +44,13 @@ def run(name, data, options, want_source):
     WORK.mkdir()
     path = WORK / name
     path.write_bytes(data.to_bytes())
-    args = argparse.Namespace(**options.to_py(), ccm=None, bayer="RGGB", quality=95,
-                              save_mask=False, verbose=False)
+    args = argparse.Namespace(**options.to_py(), ccm=None, bayer="RGGB", save_mask=False, verbose=False)
     try:
         source = preview(path) if want_source else None
         saved, stats = edge_noise.filter_file(path, args, cache)
         return (saved.name, saved.read_bytes(), source, jpeg(stats["map"]),
                 stats["survival"], stats["layers"], stats["similarity"], stats["structure"],
-                stats["layer_change"])
+                stats["layer_change"], stats["ela"], stats["kurtosis"])
     finally:
         shutil.rmtree(WORK, ignore_errors=True)
 `;
@@ -89,12 +88,12 @@ onmessage = async ({ data: job }) => {
     }
     const run = py.globals.get("run");
     const result = run(job.name, new Uint8Array(job.bytes), job.options, job.wantSource);
-    const [name, output, source, map, survival, layers, similarity, structure, layerChange] =
+    const [name, output, source, map, survival, layers, similarity, structure, layerChange, ela, kurtosis] =
       result.toJs({ create_pyproxies: false });
     result.destroy();
     run.destroy();
     postMessage({ type: "done", id: job.id, name, output, source, map,
-      survival, layers, similarity, structure, layerChange, quality: job.options.test_quality });
+      survival, layers, similarity, structure, layerChange, ela, kurtosis, quality: job.options.test_quality });
   } catch (e) {
     postMessage({ type: "error", id: job.id, message: reason(e) });
   }
