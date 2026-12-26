@@ -46,7 +46,7 @@ body.over #windows { outline: 2px solid var(--accent); }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; min-width: 0; }
 h2 { margin: 0; padding: 6px 10px; font-size: 13px; font-weight: 600; background: var(--title); border-bottom: 1px solid var(--line); }
 small { color: var(--muted); font-size: 12px; line-height: 1.35; display: block; }
-#lower { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(0, 1fr) minmax(0, 1.15fr); gap: 6px; }
+#lower { display: grid; grid-template-columns: minmax(0, 1.85fr) minmax(0, 0.9fr) minmax(0, 1.25fr); gap: 6px; }
 #lower table { width: 100%; border-collapse: collapse; }
 #lower th { text-align: left; font-weight: 400; padding: 2px 4px 2px 10px; white-space: nowrap; }
 #lower thead th { color: var(--muted); font-size: 12px; }
@@ -60,7 +60,7 @@ small { color: var(--muted); font-size: 12px; line-height: 1.35; display: block;
 
 aside { grid-area: side; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; scrollbar-color: var(--line) transparent; }
 aside > * { flex-shrink: 0; }
-#scores { display: grid; grid-template-columns: 1fr 1fr; padding: 10px 12px; position: sticky; top: 0; z-index: 1; }
+#scores { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 10px; padding: 10px 12px; position: sticky; top: 0; z-index: 1; }
 #scores b { display: block; font-size: 30px; line-height: 1.15; font-weight: 400; color: var(--accent); }
 #scores small { min-height: 1.35em; }
 .ctls { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 20px; padding: 10px 12px 14px; }

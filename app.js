@@ -15,9 +15,9 @@ const FORMAT = {
   rotate: (v) => (v ? `${v}°` : "Off"), remap: percent, shift: (v) => (v ? `${v} px` : "Off"), swap: percent,
   resample: (v) => (v === 100 ? "Off" : `${v}%`), camera: percent, ccm_strength: percent,
   edge_percent: (v) => `${v}%`, sigma: (v) => v.toFixed(1),
-  quality: String, settle: String, kurtosis: percent,
+  relate: percent, sharpness: (v) => `${v}%`, quality: String, settle: String, kurtosis: percent,
 };
-const PERCENT = new Set(["kurtosis", "remap", "swap", "resample", "camera", "ccm_strength"]);
+const PERCENT = new Set(["relate", "sharpness", "kurtosis", "remap", "swap", "resample", "camera", "ccm_strength"]);
 const layerIds = Array.from({ length: LAYERS }, (_, i) => `layer${i}`);
 
 function paintSlider(el) {
@@ -33,7 +33,7 @@ function labels() {
 
 // -------------------------------------------------------------- worker
 
-const worker = new Worker("worker.js?v=13", { type: "module" });
+const worker = new Worker("worker.js?v=15", { type: "module" });
 let engine = null;                // how far loading the engine has come
 let image = null;                 // { name, bytes, seed, decoded }
 let last = null;                  // previous scores, to show what a slider did
@@ -93,7 +93,7 @@ function run() {
     started = performance.now();
     progress(0, "Starting");
   } else if (engine) progress(engine.done, engine.step, true);
-  const options = { seed: image.seed, demosaic: $("demosaic").value, layers: layerIds.map((id) => +$(id).value) };
+  const options = { seed: image.seed, demosaic: $("demosaic").value, chroma: $("chroma").value, layers: layerIds.map((id) => +$(id).value) };
   for (const id in FORMAT) options[id] = $(id).value / (PERCENT.has(id) ? 100 : 1);
   worker.postMessage({ id: ++jobId, name: image.name, bytes: image.bytes, wantSource: !image.loaded, options });
 }
@@ -157,7 +157,7 @@ worker.onerror = () => {
 
 function delta(id, now, before) {
   const d = Math.round(now) - Math.round(before ?? now);
-  $(id).textContent = before === undefined ? "" : d ? `${d > 0 ? "Up" : "Down"} ${Math.abs(d)} from last setting` : "Same as last setting";
+  $(id).textContent = before === undefined ? "" : d ? `${d > 0 ? "Up" : "Down"} ${Math.abs(d)} from last` : "Same as last";
 }
 
 function cell(id, value, text, width) {
@@ -182,8 +182,8 @@ function fillTable(id, names, rows, text) {
 
 function clearResults() {
   last = null;
-  for (const id of ["survival", "similarity", "mean-a", "std-a", "mean-b", "std-b"]) $(id).textContent = "–";
-  $("survival-delta").textContent = $("similarity-delta").textContent = "";
+  for (const id of ["survival", "similarity", "sharp", "mean-a", "std-a", "mean-b", "std-b"]) $(id).textContent = "–";
+  $("survival-delta").textContent = $("similarity-delta").textContent = $("sharp-delta").textContent = "";
   for (let i = 0; i < LAYERS; i++) {
     for (const id of ["change", "luma", "colour"]) cell(id + i, null, String, () => 0);
   }
@@ -199,7 +199,9 @@ function showResults(m) {
   $("similarity").textContent = `${Math.round(m.similarity)}%`;
   delta("survival-delta", m.survival ?? 0, last?.survival);
   delta("similarity-delta", m.similarity, last?.similarity);
-  last = { survival: m.survival ?? 0, similarity: m.similarity };
+  $("sharp").textContent = m.sharpness ? `${Math.round(m.sharpness)}%` : "–";
+  delta("sharp-delta", m.sharpness ?? 0, last?.sharpness);
+  last = { survival: m.survival ?? 0, similarity: m.similarity, sharpness: m.sharpness ?? 0 };
 
   for (let i = 0; i < LAYERS; i++) {
     const [luma, colour] = m.layers?.[i] || [];
@@ -207,8 +209,9 @@ function showResults(m) {
     cell(`luma${i}`, luma, (v) => `${Math.round(v)}%`, (v) => v);
     cell(`colour${i}`, colour, (v) => `${Math.round(v)}%`, (v) => v);
   }
-  fillTable("structure", ["Channel covariance", "Co-occurrence", "Gradient covariance", "Local tones"], m.structure,
-    (v, i) => (i === 3 ? `${v.toFixed(1)} lv` : `${v.toFixed(1)}%`));
+  fillTable("structure", ["Channel covariance", "Co-occurrence", "Gradient covariance", "Local tones",
+    "Neighbour pixels", "Pixel pairs"], m.structure,
+    (v, i) => v.toFixed(1) + (["%", "%", "%", " lv", " pt", "%"][i]));
   fillTable("forensics", ["ELA at 95", "ELA at 90", "Kurtosis 2–4 px", "Kurtosis 4–8 px", "Kurtosis 8–16 px"],
     [...m.ela, ...m.kurtosis], (v, i) => v.toFixed(i < 2 ? 2 : 1));
   const seconds = ((performance.now() - started) / 1000).toFixed(1);
@@ -546,7 +549,7 @@ async function load(file) {
 
 // ------------------------------------------------------------ controls
 
-const settings = [...Object.keys(FORMAT), "demosaic", ...layerIds];
+const settings = [...Object.keys(FORMAT), "demosaic", "chroma", ...layerIds];
 for (const id of settings) {
   $(id).addEventListener("input", () => {
     labels();

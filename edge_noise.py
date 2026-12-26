@@ -2,18 +2,20 @@
 """Hide tiny changes in every frequency layer of an image, luma and colour.
 
 Pipeline
-  1. Resampling         scale down and back to the original size
+  1. Resampling         scale up (or down) and back to the original size
   2. Camera colour      Bayer mosaic, demosaic and 3x3 colour-correction matrix,
                         blended with the resampled image
   3. Structure          the image is split into five detail layers and a base;
                         each gets its own channel rotation, rank remapping,
-                        directional shift and patch swaps, then all are recombined
+                        directional shift, patch swaps and new neighbour
+                        correlation, then all are recombined
   4. Spatial filtering  Gaussian low-pass, Sobel gradient, high-pass residual
   5. Logical masking    edge = (gradient is strong) AND (high-pass is strong)
   6. Layers             soft grain in five octaves, fine to coarse, made at its
                         own size, resampled up and combined in Y, Cb and Cr;
                         stronger at edges and texture, faded near black and white
-  7. Kurtosis           the three finest layers are reshaped until they are as
+  7. Sharpness          the finest detail is scaled back to the original's level
+     and kurtosis       and the three finest layers are reshaped until they are as
                         heavy-tailed as in the original
   8. JPEG output        saved a few times at one quality until it settles, which
                         keeps error levels (ELA) low, as <name>_FILTER.jpg; then
@@ -49,6 +51,7 @@ LUMA = np.float32([0.299, 0.587, 0.114])
 
 LAYERS = 5          # octaves: details of about 2-4, 4-8, 8-16, 16-32, 32-64 px
 SAMPLE = 1024       # largest side of the centre crop used for measurements
+SUBSAMPLING = {"full": 0, "half": 2}   # JPEG 4:4:4 and 4:2:0
 KEEP = 16_000_000   # keep grain between runs up to this many pixels, to limit memory
 
 
@@ -369,6 +372,35 @@ def shift_along_structure(rgb, amount, rng):
     return out
 
 
+def relate_pixels(rgb, amount, rng):
+    """Change how each pixel of a layer relates to its neighbours and channels.
+
+    Every pixel moves towards its neighbours along one axis and away from them
+    along the other, so correlation rises one way and falls the other way
+    instead of the layer getting softer or harsher. The share differs per colour
+    channel and drifts over the image, which also loosens the channels from each
+    other. Each channel keeps its RMS.
+    """
+    if not amount:
+        return rgb
+    h, w = rgb.shape[:2]
+    padded = np.pad(rgb, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    sign = rng.choice([-1, 1])
+    share = [amount * way * np.float32(rng.uniform(0.5, 1, 3)) for way in (sign, -sign, 0.5 * rng.choice([-1, 1]))]
+    coarse = [max(2, -(-n // 48)) for n in (h, w)]
+    drift = [resize(rng.uniform(0.4, 1.6, coarse).astype(np.float32), (h, w)) for _ in range(3)]
+    out = np.empty_like(rgb)
+    for rows in strips(h, w):
+        p = padded[rows.start:rows.stop + 2]
+        around = ((p[1:-1, 2:] + p[1:-1, :-2]) / 2, (p[2:, 1:-1] + p[:-2, 1:-1]) / 2,
+                  (p[2:, 2:] + p[:-2, :-2] + p[2:, :-2] + p[:-2, 2:]) / 4)
+        out[rows] = rgb[rows]
+        for near, part, field in zip(around, share, drift):
+            out[rows] -= near * part * field[rows][..., None]
+    rms = lambda x: np.sqrt((x**2).mean((0, 1)))
+    return out * (rms(rgb) / np.maximum(rms(out), 1e-6))
+
+
 def swap_patches(rgb, amount, rng, size=8):
     """Swap the texture of small blocks for look-alikes from elsewhere in a layer.
 
@@ -431,14 +463,14 @@ def change_structure(rgb, args, step):
 
     A generator that reports its progress; the image is its return value.
     """
-    if not (args.rotate or args.remap or args.shift or args.swap):
+    if not (args.rotate or args.remap or args.shift or args.swap or args.relate):
         return rgb
     seed = np.random.SeedSequence().entropy if args.seed is None else args.seed
     layers = split_layers(rgb)
     for n, weight in enumerate(layer_weights(args).tolist()):
         yield step(f"Changing layer {n + 1} of {LAYERS + 1}")
         # Separate streams, so one slider doesn't reshuffle what the others did.
-        rng = [np.random.default_rng([seed, n, step]) for step in range(4)]
+        rng = [np.random.default_rng([seed, n, stream]) for stream in range(5)]
         base = n == LAYERS
         layer = layers[n]
         layer = rotate_channels(layer, args.rotate * weight * rng[0].uniform(0.5, 1.5))
@@ -447,6 +479,7 @@ def change_structure(rgb, args, step):
         layer = shift_along_structure(layer, args.shift * weight * (1 + n / 4) / 2**n, rng[2])
         if not base:
             layer = swap_patches(layer, min(1, args.swap * weight), rng[3])
+            layer = relate_pixels(layer, args.relate * weight / (1 + n) ** 1.5, rng[4])
         layers[n] = layer
     return np.clip(join_layers(layers), 0, 255).astype(np.float32)
 
@@ -539,11 +572,11 @@ def to_uint8(rgb):
     return np.uint8(np.clip(np.rint(rgb), 0, 255))
 
 
-def resave(pixels, *qualities):
-    """Pixels after saving as JPEG once per quality, with the usual 4:2:0."""
+def resave(pixels, *qualities, subsampling=2):
+    """Pixels after saving as JPEG once per quality, by default with 4:2:0."""
     for quality in qualities:
         buf = io.BytesIO()
-        Image.fromarray(pixels).save(buf, "JPEG", quality=quality, subsampling=2)
+        Image.fromarray(pixels).save(buf, "JPEG", quality=quality, subsampling=subsampling)
         pixels = np.asarray(Image.open(buf).convert("RGB"))
     return pixels
 
@@ -605,6 +638,31 @@ def moved(before, after):
             relative(before[2], after[2]), float(np.abs(before[3] - after[3]).mean())]
 
 
+def fine_detail(luma):
+    """Each pixel minus the mean of its four neighbours."""
+    p = np.pad(luma, 1, mode="edge")
+    return luma - (p[1:-1, 2:] + p[1:-1, :-2] + p[2:, 1:-1] + p[:-2, 1:-1]) / 4
+
+
+def sharpness(original, out):
+    """RMS of the finest detail as a percentage of the original's."""
+    a, b = (float(np.sqrt((fine_detail(x.astype(np.float32) @ LUMA) ** 2).mean())) for x in (original, out))
+    return 100 * b / a if a > 0.2 else None
+
+
+def match_sharpness(rgb, wanted, args):
+    """Scale the finest detail until its RMS is `wanted` times --sharpness."""
+    detail = fine_detail(rgb @ LUMA)
+    finer = fine_detail(detail)
+    # |detail + s * finer|^2 = target^2 is a quadratic in s.
+    a, b = float((finer**2).mean()), 2 * float((detail * finer).mean())
+    c = float((detail**2).mean()) - (wanted * args.sharpness) ** 2
+    if not args.sharpness or a < 1e-3:
+        return rgb
+    s = (-b + np.sqrt(max(b * b - 4 * a * c, 0))) / (2 * a)
+    return rgb + np.float32(np.clip(s, -0.5, 1.5)) * finer[..., None]
+
+
 def match_kurtosis(rgb, wanted, args, window):
     """Reshape the finest layers until they have the `wanted` kurtosis.
 
@@ -651,7 +709,7 @@ def match_kurtosis(rgb, wanted, args, window):
     powers = [solve(n, wanted[n]) if usable[n] else 1 for n in range(bands)]
     # Saving as JPEG shifts kurtosis a little, so aim off by that much.
     part = apply(rgb[window], luma[window], split_layers(luma[window]), powers)
-    saved = resave(to_uint8(part), *[args.quality] * args.settle).astype(np.float32)
+    saved = resave(to_uint8(part), *[args.quality] * args.settle, subsampling=SUBSAMPLING[args.chroma]).astype(np.float32)
     before, after = (split_layers(x @ LUMA)[:bands] for x in (part, saved))
     for n in range(bands):
         a, b = kurtosis(before[n]), kurtosis(after[n])
@@ -660,13 +718,35 @@ def match_kurtosis(rgb, wanted, args, window):
     return apply(rgb, luma, layers, powers)
 
 
+def neighbours(pixels):
+    """Correlation of fine detail with the pixel beside, below and diagonal to
+    it, and the share of every pair of successive differences (-6..6)."""
+    luma = pixels.astype(np.float32) @ LUMA
+    fine = fine_detail(luma)
+    def correlation(a, b):
+        spread = float(a.std() * b.std())
+        return float(((a - a.mean()) * (b - b.mean())).mean()) / spread if spread > 1e-3 else 0
+    lags = [correlation(fine[:, 1:], fine[:, :-1]), correlation(fine[1:], fine[:-1]),
+            correlation(fine[1:, 1:], fine[:-1, :-1])] if min(luma.shape) > 1 else [0, 0, 0]
+    pairs = np.zeros(169)
+    for plane in (luma, luma.T):
+        step = np.clip(np.rint(np.diff(plane, axis=1)), -6, 6).astype(int) + 6
+        pairs += np.bincount((step[:, 1:] * 13 + step[:, :-1]).ravel(), minlength=169)
+    return np.array(lags), pairs / max(pairs.sum(), 1)
+
+
 def structure_change(original, out, args):
-    """Each statistic's move from the original, as saved and after a re-save."""
-    load = lambda pixels, *qualities: statistics(resave(pixels, *qualities))
-    q = args.test_quality
-    # Re-saving both sides leaves out what JPEG itself would have changed.
-    return list(zip(moved(load(original), load(out)),
-                    moved(load(original, q), load(out, q))))
+    """How far each statistic moved: in the saved file, and after a re-save.
+
+    The original is saved the same way first, so the JPEG itself doesn't count.
+    """
+    before = resave(original, *[args.quality] * args.settle, subsampling=SUBSAMPLING[args.chroma])
+    def compare(a, b):
+        (lags_a, pairs_a), (lags_b, pairs_b) = neighbours(a), neighbours(b)
+        return moved(statistics(a), statistics(b)) + [
+            float(100 * np.abs(lags_a - lags_b).max()), float(50 * np.abs(pairs_a - pairs_b).sum())]
+    return list(zip(compare(before, out),
+                    compare(resave(before, args.test_quality), resave(out, args.test_quality))))
 
 
 def layer_change(original, out):
@@ -716,7 +796,7 @@ def to_rgb(img):
 
 
 def resample(img, scale):
-    """Scale down and back up, so every pixel is interpolated anew."""
+    """Scale up or down and back, so every pixel is interpolated anew."""
     if scale == 1:
         return img
     small = [max(1, round(n * scale)) for n in img.size]
@@ -753,7 +833,7 @@ def filter_steps(path, args, cache=None):
     """
     cache = {} if cache is None else cache
     key = (str(path), args.seed, args.resample, args.demosaic, args.bayer, args.camera,
-           args.ccm_strength, str(args.ccm), args.rotate, args.remap, args.shift, args.swap,
+           args.ccm_strength, str(args.ccm), args.rotate, args.remap, args.shift, args.swap, args.relate,
            str(args.layers))
     new_file, new_base = cache.get("path") != str(path), cache.get("key") != key
     edges = (key, args.sigma, args.edge_percent)
@@ -795,13 +875,15 @@ def filter_steps(path, args, cache=None):
     out, layers = yield from add_layers(base, gain, args, seed, window, step, cache)
     yield step("Matching kurtosis")
     if "wanted" not in cache:
+        cache["sharpness"] = float(np.sqrt(np.mean(fine_detail(np.asarray(source, np.float32) @ LUMA) ** 2)))
         cache["wanted"] = [kurtosis(band) for band in split_layers(np.asarray(source, np.float32) @ LUMA)[:3]]
+    out = match_sharpness(out, cache["sharpness"], args)
     out = to_uint8(match_kurtosis(out, cache["wanted"], args, window))
 
     yield step("Saving the JPG")
-    out = resave(out, *[args.quality] * (args.settle - 1))
+    out = resave(out, *[args.quality] * (args.settle - 1), subsampling=SUBSAMPLING[args.chroma])
     buf = io.BytesIO()
-    Image.fromarray(out).save(buf, "JPEG", quality=args.quality, subsampling=2, **opts)
+    Image.fromarray(out).save(buf, "JPEG", quality=args.quality, subsampling=SUBSAMPLING[args.chroma], **opts)
     saved = path.with_name(f"{path.stem}_FILTER.jpg")
     saved.write_bytes(buf.getvalue())
 
@@ -816,6 +898,7 @@ def filter_steps(path, args, cache=None):
              "structure": structure_change(original, final, args),
              "ela": [[error_level(x, q) for x in (original, final)] for q in (95, 90)],
              "kurtosis": list(zip(*fine)),
+             "sharpness": sharpness(original, final),
              "layer_change": layer_change(original, final),
              "map": to_uint8(255 * gain / max(args.edge, args.smooth, 1e-6))}
     kept = "no change applied" if overall is None else (
@@ -828,8 +911,12 @@ def filter_steps(path, args, cache=None):
                   f"grain survives: luma {cells[0]}  colour {cells[1]}")
         print(f"  base changed {stats['layer_change'][-1]:.2f} levels")
     if args.verbose:
-        names = ("channel covariance", "co-occurrence (GLCM)", "gradient covariance", "local tones")
-        for name, unit, (now, later) in zip(names, ("%", "%", "%", " levels"), stats["structure"]):
+        if stats["sharpness"]:
+            print(f"  sharpness: {stats['sharpness']:.0f}% of the original")
+        names = ("channel covariance", "co-occurrence (GLCM)", "gradient covariance", "local tones",
+                 "neighbour correlation", "pixel pairs")
+        units = ("%", "%", "%", " levels", " points", "%")
+        for name, unit, (now, later) in zip(names, units, stats["structure"]):
             if now is not None and later is not None:
                 print(f"  {name} moved {now:.1f}{unit}, after the re-save {later:.1f}{unit}")
         for quality, (before, after) in zip((95, 90), stats["ela"]):
@@ -878,9 +965,9 @@ def main():
                    help="level in smooth areas; 0 leaves them alone (default 0.6)")
     p.add_argument("--test-quality", type=int, default=75,
                    help="JPEG quality used to measure survival (default 75)")
-    p.add_argument("--resample", type=float, default=0.9,
+    p.add_argument("--resample", type=float, default=1.1,
                    help="scale to resample through before returning to full size; "
-                        "1 turns it off (default 0.9)")
+                        "below 1 loses detail, 1 turns it off (default 1.1)")
     p.add_argument("--demosaic", choices=["malvar", "bilinear", "off"], default="malvar",
                    help="interpolation after the Bayer mosaic; off skips the mosaic "
                         "and the colour matrix (default malvar)")
@@ -903,12 +990,20 @@ def main():
                    help="directional shift across edges in pixels, 0-1 (default 0.3)")
     p.add_argument("--swap", type=float, default=0.5,
                    help="share of textured 8x8 blocks to swap for look-alikes, 0-1 (default 0.5)")
+    p.add_argument("--relate", type=float, default=0.5,
+                   help="how far to change the correlation between neighbouring pixels "
+                        "in every layer, 0-1 (default 0.5)")
     p.add_argument("--edge-percent", type=float, default=10,
                    help="max share of pixels treated as edges (default 10)")
     p.add_argument("--sigma", type=float, default=1.0,
                    help="Gaussian sigma; higher ignores finer detail (default 1.0)")
     p.add_argument("--kurtosis", type=float, default=1,
                    help="how far to restore the original kurtosis, 0-1 (default 1)")
+    p.add_argument("--sharpness", type=float, default=1,
+                   help="fine detail relative to the original; 0 leaves it as filtered (default 1)")
+    p.add_argument("--chroma", choices=list(SUBSAMPLING), default="half",
+                   help="colour resolution of the JPEG; full keeps changes between channels "
+                        "but raises ELA (default half)")
     p.add_argument("--quality", type=int, default=90,
                    help="JPEG quality of the output file (default 90)")
     p.add_argument("--settle", type=int, default=3,
@@ -921,7 +1016,7 @@ def main():
     args = p.parse_args()
     limits = {"strength": (0, 20), "balance": (-1, 1), "colour": (0, 5), "edge": (0, 10),
               "smooth": (0, 10), "test_quality": (1, 100), "quality": (1, 100), "settle": (1, 10), "kurtosis": (0, 1),
-              "resample": (0.1, 1), "camera": (0, 1), "ccm_strength": (0, 1),
+              "resample": (0.1, 2), "relate": (0, 1), "sharpness": (0, 2), "camera": (0, 1), "ccm_strength": (0, 1),
               "rotate": (-20, 20), "remap": (0, 0.3), "shift": (0, 1), "swap": (0, 1),
               "edge_percent": (0, 100), "sigma": (0.1, 20)}
     for name, (low, high) in limits.items():

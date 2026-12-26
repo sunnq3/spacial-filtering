@@ -6,14 +6,17 @@ always saves the result as `<name>_FILTER.jpg`.
 1. The image is resampled, then partly blended with a simulated camera colour
    pipeline: Bayer mosaic, Malvar-He-Cutler or bilinear demosaicing, and a 3x3
    colour-correction matrix.
-2. The image is split into five detail layers and a base. Inside each one, four
-   structure steps move statistics rather than add noise: a near-identity PCA rotation of the colour channels, local rank remapping, sub-pixel shifts
-   along the structure tensor, and swaps of small texture patches.
+2. The image is split into five detail layers and a base. Inside each one, five
+   structure steps move statistics rather than add noise: a near-identity PCA
+   rotation of the colour channels, local rank remapping, sub-pixel shifts along
+   the structure tensor, swaps of small texture patches, and a directional change
+   in the correlation between neighbouring pixels.
 3. Spatial filtering (Gaussian, Sobel, high-pass), local contrast and a logical
    edge mask decide how strongly each pixel may change.
 4. Soft grain is made in five layers, from 2-4 px to 32-64 px detail. Each is
    resampled to full size, and all are combined in Y, Cb and Cr.
-5. The three finest layers are reshaped so their kurtosis matches the original.
+5. The finest detail is scaled back to the original's sharpness, and the three
+   finest layers are reshaped so their kurtosis matches the original.
 6. The JPG is saved three times at quality 90 with 4:2:0 colour, so it barely
    changes when saved again. That keeps error level analysis (ELA) low.
 7. The JPG is re-saved in memory at lower quality to measure how much of every
@@ -45,7 +48,11 @@ To run it locally: `python -m http.server`, then open http://localhost:8000
 - `--colour 0.4`, `--edge 2` and `--smooth 0.6` set where the change goes
 - `--layers 1 1 1 1 1 1` scales everything per layer, fine to coarse, then the base
 - `--rotate 2`, `--remap 0.04`, `--shift 0.3` and `--swap 0.5` set the structure steps
+- `--relate 0.5` changes the correlation between neighbouring pixels: up along one
+  axis, down along the other
+- `--sharpness 1` holds fine detail at the original's level
+- `--chroma full` keeps fine colour changes in the JPG, but raises ELA
 - `--quality 90`, `--settle 3` and `--kurtosis 1` control the output file
 - `--test-quality 75` sets the JPEG quality used to measure survival
 - `--camera 0.3`, `--demosaic`, `--bayer`, `--ccm-strength` and `--ccm` control the
-  camera step, and `--resample 0.9` the resampling
+  camera step, and `--resample 1.1` the resampling

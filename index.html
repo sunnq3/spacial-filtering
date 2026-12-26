@@ -7,7 +7,7 @@
 <meta name="description" content="Hide tiny changes in every frequency layer of an image, in your browser.">
 <meta name="theme-color" content="#15121d">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M2 4h12M2 8h8M2 12h4' stroke='%23a78bfa' stroke-width='2.5'/></svg>">
-<link rel="stylesheet" href="style.css?v=13">
+<link rel="stylesheet" href="style.css?v=15">
 </head>
 <body>
 <header id="bar">
@@ -88,6 +88,7 @@
     <section class="panel" id="scores">
       <div><span id="survive-label">Survives JPEG 75</span><b id="survival">–</b><small id="survival-delta"></small></div>
       <div><span>Similar to original</span><b id="similarity">–</b><small id="similarity-delta"></small></div>
+      <div><span>Sharpness kept</span><b id="sharp">–</b><small id="sharp-delta"></small></div>
     </section>
     <section class="panel">
       <h2>Grain</h2>
@@ -115,6 +116,9 @@
     <section class="panel">
       <h2>Structure</h2>
       <div class="ctls">
+<div class="ctl"><label for="relate">Neighbour correlation</label><output id="relate-out" for="relate"></output>
+        <input type="range" id="relate" min="0" max="100" step="5" value="50" aria-describedby="relate-hint">
+        <small id="relate-hint">Changes how each pixel relates to the ones next to it. Higher moves it further; near 100% fine texture looks directional.</small></div>
       <div class="ctl"><label for="rotate">Channel rotation</label><output id="rotate-out" for="rotate"></output>
         <input type="range" id="rotate" min="0" max="15" step="0.5" value="2" aria-describedby="rotate-hint">
         <small id="rotate-hint">Moves channel covariance. Higher makes colours drift in hue; greys stay grey.</small></div>
@@ -123,7 +127,7 @@
         <small id="remap-hint">Moves local tones and co-occurrence. Higher makes areas uneven.</small></div>
       <div class="ctl"><label for="shift">Directional shift</label><output id="shift-out" for="shift"></output>
         <input type="range" id="shift" min="0" max="1" step="0.05" value="0.3" aria-describedby="shift-hint">
-        <small id="shift-hint">Moves gradient covariance. Around 0.3 it cancels some softening from resampling; near 1 outlines wobble.</small></div>
+        <small id="shift-hint">Moves gradient covariance. Near 1 outlines wobble.</small></div>
       <div class="ctl"><label for="swap">Patch swaps</label><output id="swap-out" for="swap"></output>
         <input type="range" id="swap" min="0" max="100" step="5" value="50" aria-describedby="swap-hint">
         <small id="swap-hint">Swaps texture blocks for look-alikes. Moves the statistics only a little.</small></div>
@@ -132,12 +136,18 @@
     <section class="panel">
       <h2>Output</h2>
       <div class="ctls">
+      <div class="ctl"><label for="sharpness">Sharpness</label><output id="sharpness-out" for="sharpness"></output>
+        <input type="range" id="sharpness" min="50" max="150" step="5" value="100" aria-describedby="sharpness-hint">
+        <small id="sharpness-hint">Compared with the original. 100% matches it, higher is crisper, lower is softer.</small></div>
       <div class="ctl"><label for="quality">Saved JPG quality</label><output id="quality-out" for="quality"></output>
         <input type="range" id="quality" min="75" max="98" step="1" value="90" aria-describedby="quality-hint">
         <small id="quality-hint">ELA is lowest when a tool tests at this same quality. Lower makes smaller files with less fine detail.</small></div>
       <div class="ctl"><label for="settle">Settling saves</label><output id="settle-out" for="settle"></output>
         <input type="range" id="settle" min="1" max="6" step="1" value="3" aria-describedby="settle-hint">
         <small id="settle-hint">Saves this many times until the JPG stops changing. Higher lowers ELA.</small></div>
+      <div class="ctl"><label for="chroma">Colour detail</label>
+        <select id="chroma"><option value="half">Standard (4:2:0)</option><option value="full">Full (4:4:4)</option></select>
+        <small>Full keeps fine changes between colour channels, but raises ELA.</small></div>
       <div class="ctl"><label for="kurtosis">Kurtosis match</label><output id="kurtosis-out" for="kurtosis"></output>
         <input type="range" id="kurtosis" min="0" max="100" step="5" value="100" aria-describedby="kurtosis-hint">
         <small id="kurtosis-hint">Higher brings fine-detail kurtosis back to the original, which also restores sharpness lost in resampling.</small></div>
@@ -147,8 +157,8 @@
       <h2>Resampling and camera</h2>
       <div class="ctls">
       <div class="ctl"><label for="resample">Resample through</label><output id="resample-out" for="resample"></output>
-        <input type="range" id="resample" min="50" max="100" step="5" value="90" aria-describedby="resample-hint">
-        <small id="resample-hint">Lower is softer. 100% turns it off.</small></div>
+        <input type="range" id="resample" min="50" max="150" step="5" value="110" aria-describedby="resample-hint">
+        <small id="resample-hint">Above 100% recalculates every pixel but keeps detail. Below 100% loses detail. 100% turns it off.</small></div>
       <div class="ctl"><label for="camera">Camera effect</label><output id="camera-out" for="camera"></output>
         <input type="range" id="camera" min="0" max="100" step="5" value="30" aria-describedby="camera-hint">
         <small id="camera-hint">Higher adds more of the Bayer look, with colour fringes at sharp edges.</small></div>
@@ -173,6 +183,6 @@
   <span id="probe"></span>
   <span id="info"></span>
 </footer>
-<script type="module" src="app.js?v=13"></script>
+<script type="module" src="app.js?v=15"></script>
 </body>
 </html>
