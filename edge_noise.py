@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
-"""Hide small changes that last in every frequency layer of an image.
+"""Split an image into red, green and blue, change each on its own, merge them.
 
-Pipeline
+Every channel is a greyscale image that goes through the whole chain by itself:
   1. Warp               a smooth, non-rigid displacement field moves everything by
-                        a fraction of a pixel; every pixel is interpolated anew
-  2. Mid-band jitter    the image is split into five detail layers and a base; in
-                        the middle layers the singular values of every 8x8 RGB
+                        a fraction of a pixel; the channels share one field, so
+                        they stay in register
+  2. Mid-band jitter    the channel is split into five detail layers and a base;
+                        in the middle layers the singular values of every 8x8
                         block are scaled at random
   3. Spatial filtering  Gaussian low-pass, Sobel gradient, high-pass residual
   4. Logical masking    edge = (gradient is strong) AND (high-pass is strong)
-  5. Sensor noise       a separate PRNU pattern multiplies the red, the green and
-                        the blue channel, stronger at edges and texture; then the
-                        channels are merged
+  5. Sensor noise       the channel is multiplied by its own fine PRNU pattern,
+                        stronger at edges and texture
   6. Matching           kurtosis of the fine layers and detail strength at 24
-                        sizes are brought back to the original's
-  7. JPEG output        saved a few times with random rounding in YCbCr, as
-                        <name>_FILTER.jpg; then re-saved and shrunk in memory to
-                        measure how much of each layer's change is left
+                        sizes go back to what this channel had at the start
+Then the channels are merged and saved as <name>_FILTER.jpg. The file is re-saved
+and shrunk in memory to measure how much of each layer's change is left.
 
     python edge_noise.py photo.png            ->  photo_FILTER.jpg
     python edge_noise.py *.png --prnu 1.5 --warp 0.6 --save-mask
@@ -47,7 +46,8 @@ LUMA = np.float32([0.299, 0.587, 0.114])
 
 LAYERS = 5          # octaves: details of about 2-4, 4-8, 8-16, 16-32, 32-64 px
 SAMPLE = 1024       # largest side of the centre crop used for measurements
-SAVES = 3           # JPEG saves of the output, each with fresh random rounding
+CHANNELS = ("Red", "Green", "Blue")
+SAVES = 2           # saving twice lets the JPEG settle, which keeps ELA low
 KEEP = 16_000_000   # keep grain between runs up to this many pixels, to limit memory
 
 
@@ -158,16 +158,16 @@ def layer_weights(args):
 
 # ----------------------------------------------------------- changes that last
 
-def warp(img, amount, rng):
-    """Move the image along a smooth random field, `amount` pixels RMS.
+def warp_mesh(size, amount, rng):
+    """Mesh for a smooth random displacement field of `amount` pixels RMS.
 
     Every 32-pixel cell is mapped to a slightly displaced quadrilateral. Cells
     share their corners, so nothing tears, and the field varies over roughly
     100 to 300 pixels, so straight lines stay straight to the eye.
     """
-    w, h = img.size
+    w, h = size
     if not amount or min(w, h) < 64:
-        return img
+        return None
     cell = 32
     xs, ys = (np.unique(np.append(np.arange(0, n, cell), n)) for n in (w, h))
     shape = len(ys), len(xs)
@@ -181,16 +181,22 @@ def warp(img, amount, rng):
     dy[[0, -1]] = 0
     x = np.clip(xs[None] + dx, 0, w)
     y = np.clip(ys[:, None] + dy, 0, h)
-    mesh = [((int(xs[c]), int(ys[r]), int(xs[c + 1]), int(ys[r + 1])),
+    return [((int(xs[c]), int(ys[r]), int(xs[c + 1]), int(ys[r + 1])),
              tuple(float(v[r + a, c + b]) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1)) for v in (x, y)))
             for r in range(shape[0] - 1) for c in range(shape[1] - 1)]
-    return img.transform(img.size, Image.Transform.MESH, mesh, Image.Resampling.BICUBIC)
+
+
+def warp(channel, mesh):
+    """Apply the mesh to one channel, a greyscale image."""
+    if mesh:
+        channel = channel.transform(channel.size, Image.Transform.MESH, mesh, Image.Resampling.BICUBIC)
+    return np.asarray(channel, np.float32)
 
 
 def jitter_blocks(layer, amount, rng, size=8):
     """Scale the singular values of every block of a layer at random.
 
-    A block is a matrix of 8 rows by 8 columns times 3 channels, A = U S V'.
+    A block is a matrix A = U S V'.
     With G = A A' = U S^2 U', the result U (S + S j) V' equals A + U j U' A, so
     the eigenvectors of the small G are all that is needed. Existing texture gets
     stronger or weaker along its own directions; no new pattern is added. Two
@@ -200,34 +206,38 @@ def jitter_blocks(layer, amount, rng, size=8):
     if not amount:
         return out
     ramp = np.sin((np.arange(size) + 0.5) * np.pi / size).astype(np.float32)
-    window = np.outer(ramp, ramp)[..., None]
+    window = np.outer(ramp, ramp)
     for start in (0, size // 2):
         rows, cols = ((n - start) // size for n in layer.shape[:2])
         if rows < 1 or cols < 1:
             continue
         area = np.s_[start:start + rows * size, start:start + cols * size]
-        a = layer[area].reshape(rows, size, cols, size * 3).swapaxes(1, 2).reshape(-1, size, size * 3)
+        a = layer[area].reshape(rows, size, cols, size).swapaxes(1, 2).reshape(-1, size, size)
         _, u = np.linalg.eigh(a @ a.swapaxes(1, 2))
         j = amount * np.clip(rng.standard_normal((len(a), size, 1), dtype=np.float32), -2, 2)
-        change = (u @ (j * (u.swapaxes(1, 2) @ a))).reshape(-1, size, size, 3) * window
+        change = u @ (j * (u.swapaxes(1, 2) @ a)) * window
         change = 10 * np.tanh(change / 10)           # strong edges move less
-        out[area] += change.reshape(rows, cols, size, size, 3).swapaxes(1, 2).reshape(rows * size, cols * size, 3)
+        out[area] += change.reshape(rows, cols, size, size).swapaxes(1, 2).reshape(rows * size, cols * size)
     return out
 
 
 # Share of the jitter for every detail layer, fine to coarse.
-JITTER = (0, 1, 1, 1, 0.6)
+JITTER = (0, 1, 0.8, 0.35, 0.15)   # coarse layers show colour drift first
 
 
-def jitter_layers(rgb, args, seed, step):
-    """Jitter the middle layers. A generator that reports its progress."""
-    yield step("Splitting into layers")
-    layers = split_layers(rgb)
+def jitter_layers(channel, args, seed):
+    """Jitter the middle layers of one channel.
+
+    Each channel is taken apart along its own singular vectors. The random
+    factors are the same in all three, so texture changes strength, not colour.
+    """
+    if not args.jitter:
+        return channel
+    layers = split_layers(channel)
     for n, weight in enumerate(layer_weights(args).tolist()):
-        if JITTER[n] and args.jitter * weight:
-            yield step(f"Jittering {2 << n}-{4 << n} px detail")
+        if JITTER[n]:
             layers[n] = jitter_blocks(layers[n], args.jitter * weight * JITTER[n], np.random.default_rng([seed, 9, n]))
-    return np.clip(join_layers(layers), 0, 255).astype(np.float32)
+    return join_layers(layers)
 
 
 # ---------------------------------------------------------------- sensor noise
@@ -248,40 +258,32 @@ def strength_map(busy, args):
     return args.smooth + (args.edge - args.smooth) * busy
 
 
-def add_prnu(rgb, gain, args, seed, step, cache):
-    """Multiply every colour channel by its own sensor pattern, then merge them.
+def prnu_pattern(shape, args, seed, c):
+    """The sensor pattern of channel `c`: five octaves of soft noise, RMS 1."""
+    octave = np.arange(LAYERS) - (LAYERS - 1) / 2
+    mix = 2.0 ** (2 * octave * args.size) * layer_weights(args)
+    size = float(np.sqrt((mix**2).sum()))
+    pattern = np.zeros(shape, np.float32)
+    for n, share in enumerate((mix / max(size, 1e-6)).tolist()):
+        if share > 0.02:
+            layer = grain_layer(shape, n, np.random.default_rng([seed, c, n]))
+            for rows in strips(*shape):
+                pattern[rows] += layer[rows] * share
+    return pattern
+
+
+def add_prnu(channel, pattern, gain, args):
+    """Multiply one channel by its sensor pattern.
 
     As on a real sensor, each pixel's response is off by a small fixed share, so
     the change grows with brightness and vanishes in black; it fades out near
-    white, where pixels clip. Each pattern holds all five octaves. Patterns are
-    kept in `cache`, since most settings only scale them.
+    white, where pixels clip.
     """
-    octave = np.arange(LAYERS) - (LAYERS - 1) / 2
-    mix = 2.0 ** (octave * args.size) * layer_weights(args)
-    size = float(np.sqrt((mix**2).sum()))
-    out = rgb.copy()
-    for c, name in enumerate(("red", "green", "blue")):
-        yield step(f"Adding sensor noise to {name}")
-        if not size or not args.prnu:
-            continue
-        shares = (mix / size).round(6).tolist()
-        found = cache.get(f"prnu {c}")
-        if found and found[0] == shares:
-            pattern = found[1]
-        else:
-            cache.pop(f"prnu {c}", None)
-            pattern = np.zeros(gain.shape, np.float32)
-            for n in range(LAYERS):
-                if shares[n]:
-                    layer = grain_layer(gain.shape, n, np.random.default_rng([seed, c, n]))
-                    for rows in strips(*gain.shape):
-                        pattern[rows] += layer[rows] * shares[n]
-            if gain.size <= KEEP:
-                cache[f"prnu {c}"] = shares, pattern
-        for rows in strips(*gain.shape):
-            light = rgb[rows][..., c]
-            fade = np.clip((255 - light) / 16, 0, 1)
-            out[rows][..., c] += light * fade * pattern[rows] * gain[rows] * (0.01 * args.prnu)
+    out = np.empty_like(channel)
+    for rows in strips(*channel.shape):
+        light = np.clip(channel[rows], 0, 255)
+        fade = np.minimum((255 - light) / 16, 1)
+        out[rows] = channel[rows] + light * fade * pattern[rows] * gain[rows] * (0.01 * args.prnu)
     return out
 
 
@@ -295,31 +297,6 @@ def centre_window(shape):
 
 def to_uint8(rgb):
     return np.uint8(np.clip(np.rint(rgb), 0, 255))
-
-
-def save_jpeg(rgb, quality, rng, file=None, **options):
-    """Save float RGB as 4:2:0 JPEG with random rounding, and return its pixels.
-
-    Values are rounded up or down at random in YCbCr, in proportion to their
-    fraction. Plain rounding would put every save on the same lattice of values.
-    """
-    r, g, b = (rgb[..., c].astype(np.float32) for c in range(3))
-    planes = (0.299 * r + 0.587 * g + 0.114 * b,
-              128 - 0.168736 * r - 0.331264 * g + 0.5 * b,
-              128 + 0.5 * r - 0.418688 * g - 0.081312 * b)
-    dithered = [np.uint8(np.clip(p + rng.random(p.shape, np.float32), 0, 255)) for p in planes]
-    img = Image.merge("YCbCr", [Image.fromarray(p) for p in dithered])
-    file = io.BytesIO() if file is None else file
-    img.save(file, "JPEG", quality=quality, subsampling=2, **options)
-    return np.asarray(Image.open(file).convert("RGB"))
-
-
-def save_output(rgb, args, seed, file=None, **options):
-    """The output file's chain of saves. Returns the final pixels."""
-    rng = np.random.default_rng([seed, 7])
-    for _ in range(SAVES - 1):
-        rgb = save_jpeg(rgb, args.quality, rng)
-    return save_jpeg(rgb, args.quality, rng, file, **options)
 
 
 def resave(pixels, *qualities):
@@ -347,28 +324,25 @@ def survival(original, out, final, args):
     """How much of the whole change is left after a re-save and after shrinking.
 
     Returns (percent after the re-save, percent after shrinking to half size,
-    table), with a row (levels changed, percent of luma left, percent of colour
-    left after the re-save) for every layer and the base.
+    table), with a row (levels changed, percent left in red, green and blue after
+    the re-save) for every layer and the base.
     """
-    def ycc(rgb):
-        y = rgb @ LUMA
-        return np.stack([y, 0.564 * (rgb[..., 2] - y), 0.713 * (rgb[..., 0] - y)], axis=-1)
     def shrink(pixels):
         img = Image.fromarray(pixels)
         small = img.resize([max(1, n // 2) for n in img.size], Image.Resampling.BICUBIC)
         return np.asarray(small.resize(img.size, Image.Resampling.BICUBIC))
     # Both sides go through the same steps, so losses to JPEG itself cancel out.
     plain = resave(original, *[args.quality] * SAVES)
-    made = split_layers(ycc(out - original.astype(np.float32)))
+    made = split_layers(out - original.astype(np.float32))
     size = np.array([(m**2).mean((0, 1)) for m in made], np.float64)
-    if size.sum() < 0.01:
+    if size.sum() < 0.03:
         return None, None, None
     kept = []
     for test in (lambda x: resave(x, args.test_quality), shrink):
-        left = split_layers(ycc(test(final).astype(np.float32) - test(plain).astype(np.float32)))
+        left = split_layers(test(final).astype(np.float32) - test(plain).astype(np.float32))
         kept.append(np.array([(a * b).mean((0, 1)) for a, b in zip(left, made)], np.float64))
     percent = lambda a, b: float(np.clip(100 * a / b, 0, 100)) if b > 1e-3 else None
-    table = [(float(np.sqrt(b.sum())), percent(a[0], b[0]), percent(a[1:].sum(), b[1:].sum()))
+    table = [(float(np.sqrt(b.mean())), *(percent(x, y) for x, y in zip(a, b)))
              for a, b in zip(kept[0], size)]
     return percent(kept[0].sum(), size.sum()), percent(kept[1].sum(), size.sum()), table
 
@@ -490,32 +464,27 @@ def apply_profile(luma, gains):
     return np.fft.irfft2(spectrum, padded.shape)[:h, :w].astype(np.float32)
 
 
-def match_sharpness(rgb, wanted, args, window, seed):
-    """Give the image the original's sharpness profile, as it will be once saved."""
-    if min(rgb.shape[:2]) < 16:
-        return rgb
+def match_sharpness(channel, wanted, args, window):
+    """Give one channel back the sharpness profile it started with."""
+    if min(channel.shape) < 16:
+        return channel
     # A setting other than 1 acts fully on detail finer than 4 px.
     wanted = wanted * args.sharpness ** np.minimum(PROFILE * 4, 1)
-    part, gains = rgb[window], np.ones(len(PROFILE))
-    luma = part @ LUMA
-    for _ in range(3):
-        trial = part + (apply_profile(luma, gains) - luma)[..., None]
-        saved = save_output(trial, args, seed)
-        now = sharpness_profile(saved.astype(np.float32) @ LUMA)
+    part, gains = channel[window], np.ones(len(PROFILE))
+    for _ in range(2):
+        now = sharpness_profile(apply_profile(part, gains))
         # The small constant leaves sizes alone that hold next to nothing.
         gains = np.clip(gains * (wanted + 0.05) / (now + 0.05), 0.5, 3)
-    luma = rgb @ LUMA
-    return rgb + (apply_profile(luma, gains) - luma)[..., None]
+    return apply_profile(channel, gains)
 
 
-def match_kurtosis(rgb, wanted, args, window, seed):
-    """Reshape the finest layers until they have the `wanted` kurtosis.
+def match_kurtosis(channel, wanted):
+    """Reshape one channel's finest layers until they have the `wanted` kurtosis.
 
     Every value x becomes sign(x) * |x|**p, rescaled to the same RMS. A power
     above 1 sharpens strong detail against weak detail and raises kurtosis.
     """
-    luma = rgb @ LUMA
-    layers = split_layers(luma)
+    layers = split_layers(channel)
     bands = len(wanted)
     usable = [k is not None and kurtosis(x) is not None for k, x in zip(wanted, layers)]
 
@@ -545,20 +514,10 @@ def match_kurtosis(rgb, wanted, args, window, seed):
             y[rows] = np.copysign(lookup(powers, np.abs(x[rows]) / 256), x[rows])
         return y * np.sqrt(np.mean(x**2) / max(np.mean(y**2), 1e-12))
 
-    def apply(rgb, luma, layers, powers):
-        new = [reshape(band, p) for band, p in zip(layers, powers)]
-        return rgb + (join_layers(new + layers[bands:]) - luma)[..., None]
-
-    powers = [solve(n, wanted[n]) if usable[n] else 1 for n in range(bands)]
-    # Saving as JPEG shifts kurtosis a little, so aim off by that much.
-    part = apply(rgb[window], luma[window], split_layers(luma[window]), powers)
-    saved = save_output(part, args, seed).astype(np.float32)
-    before, after = (split_layers(x @ LUMA)[:bands] for x in (part, saved))
     for n in range(bands):
-        a, b = kurtosis(before[n]), kurtosis(after[n])
-        if usable[n] and a and b:
-            powers[n] = solve(n, wanted[n] * np.clip(a / b, 0.7, 1.4))
-    return apply(rgb, luma, layers, powers)
+        if usable[n]:
+            layers[n] = reshape(layers[n], solve(n, wanted[n]))
+    return join_layers(layers)
 
 
 # -------------------------------------------------------------------- file I/O
@@ -604,13 +563,9 @@ def read_source(path):
         return to_rgb(src), opts
 
 
-# Every step in order, with its rough share of the running time.
-READ = [("Reading the image", 2)]
-PREPARE = [("Warping", 8), ("Splitting into layers", 14), ("Jittering 4-8 px detail", 20), ("Jittering 8-16 px detail", 5),
-           ("Jittering 16-32 px detail", 1), ("Jittering 32-64 px detail", 7)]
-FINISH = [("Finding edges", 25), ("Adding sensor noise to red", 16), ("Adding sensor noise to green", 16),
-          ("Adding sensor noise to blue", 16), ("Matching kurtosis", 17), ("Matching sharpness", 20),
-          ("Saving the JPG", 14), ("Measuring the result", 25)]
+# The steps of one channel, with their rough share of the running time.
+FIRST = (("warping", 5), ("jittering the middle layers", 22), ("finding edges", 22))
+SECOND = (("adding sensor noise", 14), ("matching kurtosis", 14), ("matching sharpness", 12))
 
 
 def filter_steps(path, args, cache=None):
@@ -624,11 +579,14 @@ def filter_steps(path, args, cache=None):
     seed = args.seed
     if seed is None:
         seed = int(np.random.SeedSequence().generate_state(1)[0])
-    key = (str(path), seed, args.warp, args.jitter, str(args.layers))
-    new_file, new_base = cache.get("path") != str(path), cache.get("key") != key
-    ready = set() if new_base else {"Finding edges"}
-    ready |= {name for c, (name, _) in enumerate(FINISH[1:4]) if f"prnu {c}" in cache and not new_file}
-    plan = READ * new_file + PREPARE * new_base + [(name, 4 if name in ready else share) for name, share in FINISH]
+    base_key = (str(path), seed, args.warp, args.jitter, str(args.layers))
+    noise_key = (str(path), seed, args.size, str(args.layers))
+    new_file = cache.get("path") != str(path)
+    plan = [("Splitting the channels", 4)] * new_file
+    for c, channel in enumerate(CHANNELS):
+        known = cache.get(f"base {c}", (None,))[0] == base_key
+        plan += [(f"{channel}: {name}", share) for name, share in FIRST * (not known) + SECOND]
+    plan += [("Merging and saving", 12), ("Measuring the result", 30)]
     names, shares = zip(*plan)
     starts = np.cumsum((0, *shares)) / sum(shares)
 
@@ -637,43 +595,64 @@ def filter_steps(path, args, cache=None):
 
     if new_file:
         cache.clear()
-        yield step("Reading the image")
-        cache["source"] = read_source(path)
+        yield step("Splitting the channels")
+        source, opts = read_source(path)
+        cache["source"] = source, opts, source.split()
         cache["path"] = str(path)
-    source, opts = cache["source"]
-    window = centre_window(source.size[::-1])
+    source, opts, split = cache["source"]
+    shape = source.size[::-1]
+    window = centre_window(shape)
     original = np.asarray(source)[window]
-    if new_base:
-        for name in ("key", "base", "busy"):         # frees memory
-            cache.pop(name, None)
-        yield step("Warping")
-        base = np.asarray(warp(source, args.warp, np.random.default_rng([seed, 8])), np.float32)
-        cache["base"] = yield from jitter_layers(base, args, seed, step)
-    base = cache["base"]
-    yield step("Finding edges")
-    if new_base:
-        luma = base @ LUMA / 255
-        cache["busy"] = busyness(luma, edge_mask(luma, 1, args.edge_percent))
-        cache["key"] = key
-    gain = strength_map(cache["busy"], args)
-    out = yield from add_prnu(base, gain, args, seed, step, cache)
+    mesh = warp_mesh(source.size, args.warp, np.random.default_rng([seed, 8]))
+    merged, maps = np.empty((*shape, 3), np.float32), []
 
-    yield step("Matching kurtosis")
-    if "wanted" not in cache:
-        cache["profile"] = sharpness_profile(original.astype(np.float32) @ LUMA)
-        cache["wanted"] = [kurtosis(band) for band in split_layers(np.asarray(source, np.float32) @ LUMA)[:3]]
-    out = match_kurtosis(out, cache["wanted"], args, window, seed)
-    yield step("Matching sharpness")
-    out = np.clip(match_sharpness(out, cache["profile"], args, window, seed), 0, 255)
+    for c, channel in enumerate(CHANNELS):
+        if cache.get(f"base {c}", (None,))[0] != base_key:
+            cache.pop(f"base {c}", None)             # frees memory
+            yield step(f"{channel}: warping")
+            base = warp(split[c], mesh)
+            yield step(f"{channel}: jittering the middle layers")
+            base = np.clip(jitter_layers(base, args, seed), 0, 255)
+            yield step(f"{channel}: finding edges")
+            busy = busyness(base / 255, edge_mask(base / 255, 1, args.edge_percent))
+            cache[f"base {c}"] = base_key, base, busy
+        _, base, busy = cache[f"base {c}"]
+        gain = strength_map(busy, args)
+        maps.append(gain)
 
-    yield step("Saving the JPG")
+        yield step(f"{channel}: adding sensor noise")
+        if cache.get(f"noise {c}", (None,))[0] == noise_key:
+            pattern = cache[f"noise {c}"][1]
+        else:
+            cache.pop(f"noise {c}", None)
+            pattern = prnu_pattern(shape, args, seed, c)
+            if pattern.size <= KEEP:
+                cache[f"noise {c}"] = noise_key, pattern
+        plane = add_prnu(base, pattern, gain, args)
+
+        yield step(f"{channel}: matching kurtosis")
+        if f"wanted {c}" not in cache:
+            whole = np.asarray(split[c], np.float32)
+            cache[f"wanted {c}"] = ([kurtosis(band) for band in split_layers(whole)[:3]],
+                                    sharpness_profile(whole[window]))
+        heavy, profile = cache[f"wanted {c}"]
+        plane = match_kurtosis(plane, heavy)
+        yield step(f"{channel}: matching sharpness")
+        merged[..., c] = match_sharpness(plane, profile, args, window)
+
+    yield step("Merging and saving")
+    out = np.clip(merged[window], 0, 255)
+    pixels = to_uint8(merged)
+    pixels = resave(pixels, *[args.quality] * (SAVES - 1))
     buf = io.BytesIO()
-    final = save_output(out, args, seed, buf, **opts)[window]
+    Image.fromarray(pixels).save(buf, "JPEG", quality=args.quality, subsampling=2, **opts)
+    final = np.asarray(Image.open(buf).convert("RGB"))[window]
+    gain = sum(maps) / 3
     saved = path.with_name(f"{path.stem}_FILTER.jpg")
     saved.write_bytes(buf.getvalue())
 
     yield step("Measuring the result")
-    resaved, shrunk, table = survival(original, out[window], final, args)
+    resaved, shrunk, table = survival(original, out, final, args)
     fine = [[kurtosis(band) for band in split_layers(x.astype(np.float32) @ LUMA)[:3]]
             for x in (original, final)]
     stats = {"survival": resaved, "shrunk": shrunk, "layers": table,
@@ -682,7 +661,7 @@ def filter_steps(path, args, cache=None):
              "ela": [[error_level(x, q) for x in (original, final)] for q in (95, 90)],
              "kurtosis": list(zip(*fine)),
              "profile": [float(100 * b / a) if a > 0.2 else None for a, b in zip(
-                 cache["profile"], sharpness_profile(final.astype(np.float32) @ LUMA))],
+                 sharpness_profile(original.astype(np.float32) @ LUMA), sharpness_profile(final.astype(np.float32) @ LUMA))],
              "map": to_uint8(255 * gain / max(args.edge, args.smooth, 1e-6))}
     report(path, saved, stats, args)
     return saved, stats
@@ -697,7 +676,7 @@ def report(path, saved, stats, args):
         for n, (levels, *left) in enumerate(stats["layers"] or []):
             cells = ["   -" if v is None else f"{v:3.0f}%" for v in left]
             name = "base" if n == LAYERS else f"{2 << n}-{4 << n} px"
-            print(f"  {name:>8} changed {levels:.2f} levels, still there: luma {cells[0]}  colour {cells[1]}")
+            print(f"  {name:>8} changed {levels:.2f} levels, still there: red {cells[0]}  green {cells[1]}  blue {cells[2]}")
         names = ("channel covariance", "co-occurrence (GLCM)", "neighbour correlation", "pixel pairs")
         for name, unit, (now, later) in zip(names, ("%", "%", " points", "%"), stats["structure"]):
             if now is not None and later is not None:
@@ -734,7 +713,7 @@ def show_progress(done, name):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Hide small changes that last in every frequency layer.")
+    p = argparse.ArgumentParser(description="Split an image into red, green and blue, change each on its own, merge them.")
     p.add_argument("images", nargs="+", type=Path)
     p.add_argument("--warp", type=float, default=0.4,
                    help="average movement in pixels of the smooth warp (default 0.4)")
@@ -742,10 +721,10 @@ def main():
                    help="random change of the singular values in the middle layers, 0-1 (default 0.25)")
     p.add_argument("--prnu", type=float, default=1,
                    help="sensor noise per colour channel, in percent of the brightness (default 1)")
-    p.add_argument("--size", type=float, default=0,
-                   help="-1 is fine noise, 1 coarse noise, which survives better (default 0)")
-    p.add_argument("--edge", type=float, default=2,
-                   help="noise level at edges and busy texture (default 2)")
+    p.add_argument("--size", type=float, default=-0.5,
+                   help="-1 is fine noise, 1 coarse noise, which survives better (default -0.5)")
+    p.add_argument("--edge", type=float, default=1.5,
+                   help="noise level at edges and busy texture (default 1.5)")
     p.add_argument("--smooth", type=float, default=0.6,
                    help="noise level in smooth areas; 0 leaves them alone (default 0.6)")
     p.add_argument("--edge-percent", type=float, default=10,
@@ -755,8 +734,8 @@ def main():
                         "layers; put it after the images (default 1 1 1 1 1)")
     p.add_argument("--sharpness", type=float, default=1,
                    help="detail strength relative to the original (default 1)")
-    p.add_argument("--quality", type=int, default=90,
-                   help="JPEG quality of the output file (default 90)")
+    p.add_argument("--quality", type=int, default=95,
+                   help="JPEG quality of the output file (default 95)")
     p.add_argument("--test-quality", type=int, default=75,
                    help="JPEG quality used to measure survival (default 75)")
     p.add_argument("--seed", type=int, help="make the pattern repeatable")

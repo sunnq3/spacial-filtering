@@ -29,7 +29,7 @@ function labels() {
 
 // -------------------------------------------------------------- worker
 
-const worker = new Worker("worker.js?v=19", { type: "module" });
+const worker = new Worker("worker.js?v=20", { type: "module" });
 let engine = null;                // how far loading the engine has come
 let image = null;                 // { name, bytes, seed, decoded }
 let last = null;                  // previous scores, to show what a slider did
@@ -181,7 +181,7 @@ function clearResults() {
   for (const id of ["survival", "shrunk", "similarity", "mean-a", "std-a", "mean-b", "std-b"]) $(id).textContent = "–";
   $("survival-delta").textContent = $("similarity-delta").textContent = $("shrunk-delta").textContent = "";
   for (let i = 0; i < LAYERS; i++) {
-    for (const id of ["change", "luma", "colour"]) cell(id + i, null, String, () => 0);
+    for (const id of ["change", "red", "green", "blue"]) cell(id + i, null, String, () => 0);
   }
   $("structure").replaceChildren();
   $("forensics").replaceChildren();
@@ -204,10 +204,9 @@ function showResults(m) {
   last = { survival: m.survival ?? 0, shrunk: m.shrunk ?? 0, similarity: m.similarity };
 
   for (let i = 0; i < LAYERS; i++) {
-    const [levels, luma, colour] = m.layers?.[i] || [];
+    const [levels, ...left] = m.layers?.[i] || [];
     cell(`change${i}`, levels, (v) => v.toFixed(2), (v) => v * 12);
-    cell(`luma${i}`, luma, (v) => `${Math.round(v)}%`, (v) => v);
-    cell(`colour${i}`, colour, (v) => `${Math.round(v)}%`, (v) => v);
+    ["red", "green", "blue"].forEach((name, c) => cell(name + i, left[c], (v) => `${Math.round(v)}%`, (v) => v));
   }
   fillTable("structure", ["Channel covariance", "Co-occurrence", "Neighbour pixels", "Pixel pairs"], m.structure,
     (v, i) => v.toFixed(1) + (i === 2 ? " pt" : "%"));
@@ -254,6 +253,27 @@ async function pixels(blob, size) {
   return canvas;
 }
 
+// Like Fiji's split channels: -1 is the merged image, 0 to 2 one greyscale channel.
+let channel = -1;
+
+function split(picture) {
+  if (!picture || channel < 0) return picture;
+  picture.split ??= [];
+  return (picture.split[channel] ??= (() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = picture.width;
+    canvas.height = picture.height;
+    const g = canvas.getContext("2d"), out = g.createImageData(canvas.width, canvas.height);
+    const from = picture.data, to = out.data;
+    for (let i = 0; i < to.length; i += 4) {
+      to[i] = to[i + 1] = to[i + 2] = from[i + channel];
+      to[i + 3] = 255;
+    }
+    g.putImageData(out, 0, 0);
+    return canvas;
+  })());
+}
+
 const LUTS = {
   violet: [[0, 14, 12, 20], [0.3, 70, 40, 150], [0.65, 178, 120, 255], [1, 255, 245, 255]],
   fire: [[0, 0, 0, 0], [0.25, 90, 0, 150], [0.5, 220, 40, 40], [0.75, 255, 170, 0], [1, 255, 255, 230]],
@@ -297,7 +317,8 @@ async function paintThird() {
   const g = canvas.getContext("2d");
   const out = g.createImageData(width, height), d = out.data;
   for (let i = 0; i < d.length; i += 4) {
-    const red = b[i] - a[i], green = b[i + 1] - a[i + 1], blue = b[i + 2] - a[i + 2];
+    let red = b[i] - a[i], green = b[i + 1] - a[i + 1], blue = b[i + 2] - a[i + 2];
+    if (channel >= 0) red = green = blue = channel === 0 ? red : channel === 1 ? green : blue;
     if (table) {
       const size = Math.max(Math.abs(red), Math.abs(green), Math.abs(blue)) * gain;
       const k = (size > 255 ? 255 : size) * 3;
@@ -316,7 +337,7 @@ function histogram(data) {
   const bins = new Float64Array(256);
   let sum = 0, squares = 0;
   for (let i = 0; i < data.length; i += 4) {
-    const y = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    const y = channel >= 0 ? data[i + channel] : 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
     bins[y | 0]++;
     sum += y;
     squares += y * y;
@@ -377,7 +398,7 @@ function draw() {
   cancelAnimationFrame(frame);
   frame = requestAnimationFrame(() => {
     for (const key in canvases) {
-      const canvas = canvases[key], picture = views[key], dpr = devicePixelRatio;
+      const canvas = canvases[key], picture = key === "third" ? views.third : split(views[key]), dpr = devicePixelRatio;
       canvas.width = Math.round(canvas.clientWidth * dpr);
       canvas.height = Math.round(canvas.clientHeight * dpr);
       if (!picture) continue;
@@ -585,6 +606,15 @@ $("reset").addEventListener("click", () => {
   labels();
   run();
 });
+for (const radio of document.getElementsByName("channel")) {
+  radio.addEventListener("change", () => {
+    channel = +radio.value;
+    $("hist-channel").textContent = channel < 0 ? "" : ` – ${["red", "green", "blue"][channel]}`;
+    paintThird();
+    paintHistogram();
+    draw();
+  });
+}
 for (const id of ["third", "lut", "gain"]) {
   $(id).addEventListener("input", () => {
     $("gain-out").value = $("gain").value;
