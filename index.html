@@ -58,6 +58,7 @@
   tbody th { text-align: left; font-weight: 400; }
   td { width: 35%; padding: 2px 6px; font-variant-numeric: tabular-nums; border-right: 3px solid var(--panel);
        background: linear-gradient(color-mix(in srgb, var(--accent) 35%, transparent) 0 0) 0 0 / var(--v) 100% no-repeat var(--bg); }
+  #structure td { width: 27%; background: none; }
   details > div { margin-top: 20px; }
   summary { cursor: pointer; font-weight: 600; }
   #status { overflow-wrap: anywhere; }
@@ -100,6 +101,11 @@
       <thead><tr><th scope="col">Detail size</th><th scope="col">Luma</th><th scope="col">Colour</th></tr></thead>
       <tbody id="layers"></tbody>
     </table>
+    <table>
+      <caption>How far the statistics moved from the original</caption>
+      <thead><tr><th scope="col">Statistic</th><th scope="col">Saved</th><th scope="col">Re-saved</th></tr></thead>
+      <tbody id="structure"></tbody>
+    </table>
   </section>
   <p id="status" role="status">Loading the image engine…</p>
   <div>
@@ -132,6 +138,29 @@
     <input type="range" id="test_quality" min="30" max="95" step="5" value="75" aria-describedby="test_quality-hint">
     <small id="test_quality-hint">Doesn’t change the image. Sets how hard the survival test compresses. Lower is harsher.</small>
   </div>
+  <details open>
+    <summary>Structure</summary>
+  <div>
+    <div class="row"><label for="rotate">Channel rotation</label><output id="rotate-out"></output></div>
+    <input type="range" id="rotate" min="0" max="15" step="0.5" value="2" aria-describedby="rotate-hint">
+    <small id="rotate-hint">Moves channel covariance. Higher: colours drift in hue. Greys stay grey.</small>
+  </div>
+  <div>
+    <div class="row"><label for="remap">Local tone remap</label><output id="remap-out"></output></div>
+    <input type="range" id="remap" min="0" max="30" step="1" value="4" aria-describedby="remap-hint">
+    <small id="remap-hint">Moves local tones. Higher: patches get lighter or darker, and skies can look uneven.</small>
+  </div>
+  <div>
+    <div class="row"><label for="shift">Directional shift</label><output id="shift-out"></output></div>
+    <input type="range" id="shift" min="0" max="1" step="0.05" value="0.3" aria-describedby="shift-hint">
+    <small id="shift-hint">Moves gradient covariance. Around 0.3 it mostly cancels the softening from resampling; higher moves it more, but outlines start to wobble.</small>
+  </div>
+  <div>
+    <div class="row"><label for="swap">Patch swaps</label><output id="swap-out"></output></div>
+    <input type="range" id="swap" min="0" max="100" step="5" value="50" aria-describedby="swap-hint">
+    <small id="swap-hint">Higher: more texture blocks are replaced by look-alikes. Moves the statistics only a little, because clean edges are skipped.</small>
+  </div>
+  </details>
   <details>
     <summary>Resampling and camera</summary>
   <div>
@@ -179,7 +208,7 @@ const MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "im
                bmp: "image/bmp", avif: "image/avif", ico: "image/x-icon" };
 const RAW = /\.(arw|cr2|cr3|dng|nef|nrw|orf|pef|raf|raw|rw2|srw)$/i;
 
-const worker = new Worker("worker.js?v=5", { type: "module" });
+const worker = new Worker("worker.js?v=6", { type: "module" });
 let image = null;              // { name, bytes, seed }
 let urls = {};                 // source / map / change / output object URLs
 let last = null;               // previous scores, to show what a slider did
@@ -249,7 +278,20 @@ function showResults(m) {
     }));
     return tr;
   }));
-  say(none ? "No change applied. Raise Strength, Edges or Smooth areas. Pure black and white are left alone." : "");
+  const names = ["Channel covariance", "Co-occurrence", "Gradient covariance", "Local tones"];
+  $("structure").replaceChildren(...m.structure.map((row, i) => {
+    const tr = document.createElement("tr");
+    const th = document.createElement("th");
+    th.scope = "row";
+    th.textContent = names[i];
+    tr.append(th, ...row.map((v) => {
+      const td = document.createElement("td");
+      td.textContent = v === undefined || v === null ? "n/a" : i === 3 ? `${v.toFixed(1)} levels` : `${v.toFixed(1)}%`;
+      return td;
+    }));
+    return tr;
+  }));
+  say(none ? "No grain applied. Raise Strength, Edges or Smooth areas. Pure black and white are left alone." : "");
 }
 
 worker.onmessage = ({ data: m }) => {
@@ -357,10 +399,11 @@ async function load(file) {
 const FORMAT = {
   strength: (v) => (v ? `${v}×` : "Off"), balance: (v) => (v ? `${v > 0 ? "Coarse" : "Fine"} ${Math.abs(v)}` : "Even"),
   colour: (v) => (v ? `${v}×` : "Off"), edge: (v) => `${v}×`, smooth: (v) => (v ? `${v}×` : "Off"),
-  test_quality: (v) => v, resample: (v) => (v === 100 ? "Off" : `${v}%`), camera: (v) => (v ? `${v}%` : "Off"),
+  rotate: (v) => (v ? `${v}°` : "Off"), remap: (v) => (v ? `${v}%` : "Off"),
+  shift: (v) => (v ? `${v} px` : "Off"), swap: (v) => (v ? `${v}%` : "Off"), test_quality: (v) => v, resample: (v) => (v === 100 ? "Off" : `${v}%`), camera: (v) => (v ? `${v}%` : "Off"),
   ccm_strength: (v) => (v ? `${v}%` : "Off"), edge_percent: (v) => `${v}%`, sigma: (v) => v.toFixed(1),
 };
-const PERCENT = new Set(["resample", "camera", "ccm_strength"]);
+const PERCENT = new Set(["remap", "swap", "resample", "camera", "ccm_strength"]);
 function labels() {
   for (const id in FORMAT) $(`${id}-out`).value = FORMAT[id](+$(id).value);
   $("ccm_strength").disabled = $("demosaic").disabled = $("camera").value === "0";

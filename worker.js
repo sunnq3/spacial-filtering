@@ -35,7 +35,11 @@ def jpeg(pixels):
     Image.fromarray(pixels).save(buf, "JPEG", quality=90)
     return buf.getvalue()
 
+cache = {}
+
 def run(name, data, options, want_source):
+    if want_source:
+        cache.clear()                       # a new image
     shutil.rmtree(WORK, ignore_errors=True)
     WORK.mkdir()
     path = WORK / name
@@ -44,12 +48,12 @@ def run(name, data, options, want_source):
                               save_mask=False, verbose=False)
     try:
         source = preview(path) if want_source else None
-        saved, stats = edge_noise.filter_file(path, args)
+        saved, stats = edge_noise.filter_file(path, args, cache)
         # What changed, eight times stronger, around mid grey.
         change = np.asarray(stats["pixels"], np.int16) - np.asarray(stats["source"], np.int16)
         change = np.uint8(np.clip(128 + 8 * change, 0, 255))
         return (saved.name, saved.read_bytes(), source, jpeg(stats["map"]), jpeg(change),
-                stats["survival"], stats["layers"], stats["similarity"])
+                stats["survival"], stats["layers"], stats["similarity"], stats["structure"])
     finally:
         shutil.rmtree(WORK, ignore_errors=True)
 `;
@@ -87,12 +91,12 @@ onmessage = async ({ data: job }) => {
     }
     const run = py.globals.get("run");
     const result = run(job.name, new Uint8Array(job.bytes), job.options, job.wantSource);
-    const [name, output, source, map, change, survival, layers, similarity] =
+    const [name, output, source, map, change, survival, layers, similarity, structure] =
       result.toJs({ create_pyproxies: false });
     result.destroy();
     run.destroy();
     postMessage({ type: "done", id: job.id, name, output, source, map, change,
-      survival, layers, similarity, quality: job.options.test_quality });
+      survival, layers, similarity, structure, quality: job.options.test_quality });
   } catch (e) {
     postMessage({ type: "error", id: job.id, message: reason(e) });
   }

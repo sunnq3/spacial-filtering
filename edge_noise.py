@@ -5,12 +5,14 @@ Pipeline
   1. Resampling         scale down and back to the original size
   2. Camera colour      Bayer mosaic, demosaic and 3x3 colour-correction matrix,
                         blended with the resampled image
-  3. Spatial filtering  Gaussian low-pass, Sobel gradient, high-pass residual
-  4. Logical masking    edge = (gradient is strong) AND (high-pass is strong)
-  5. Layers             soft grain in five octaves, fine to coarse, made at its
+  3. Structure          channel-space rotation, local rank remapping, directional
+                        shifts along the structure tensor, self-similar patch swaps
+  4. Spatial filtering  Gaussian low-pass, Sobel gradient, high-pass residual
+  5. Logical masking    edge = (gradient is strong) AND (high-pass is strong)
+  6. Layers             soft grain in five octaves, fine to coarse, made at its
                         own size, resampled up and combined in Y, Cb and Cr;
                         stronger at edges and texture, faded near black and white
-  6. JPEG output        saved as <name>_FILTER.jpg, then re-saved in memory at
+  7. JPEG output        saved as <name>_FILTER.jpg, then re-saved in memory at
                         --test-quality to measure how much of each layer is left
 
     python edge_noise.py photo.png            ->  photo_FILTER.jpg
@@ -193,6 +195,153 @@ def camera_colour(rgb, args):
     return (rgb + args.camera * (v * 255 - rgb)).astype(np.float32)
 
 
+# ---------------------------------------------------------------- structure
+
+def rotate_channels(rgb, degrees):
+    """Multiply [R, G, B] by a near-identity matrix built from the image's PCA.
+
+    Rotates around the grey axis, so greys stay grey, and slightly stretches the
+    second principal component against the third. Both act around the mean.
+    """
+    pixels = rgb.reshape(-1, 3)
+    if not degrees or len(pixels) < 2:
+        return rgb
+    pixels = pixels[::max(1, len(pixels) // 200_000)]
+    mean = pixels.mean(0)
+    _, axes = np.linalg.eigh(np.cov(pixels.T.astype(np.float64)) + 1e-9 * np.eye(3))
+    stretch = axes @ np.diag([1 - 0.02 * degrees, 1 + 0.02 * degrees, 1]) @ axes.T
+
+    angle = np.radians(degrees)
+    k = np.array([[0, -1, 1], [1, 0, -1], [-1, 1, 0]]) / np.sqrt(3)      # Rodrigues
+    rotation = np.eye(3) + np.sin(angle) * k + (1 - np.cos(angle)) * k @ k
+    matrix = (rotation @ stretch).astype(np.float32)
+    return (rgb - mean) @ matrix.T + mean
+
+
+def remap_ranks(rgb, amount, rng, tile=64):
+    """Local histogram specification towards each window's own, shifted CDF.
+
+    A pixel at rank u of its window takes the value found at rank u + shift.
+    Windows are blended bilinearly, so no tile borders appear.
+    """
+    if not amount:
+        return rgb
+    luma = np.clip(rgb @ LUMA, 0, 255)
+    h, w = luma.shape
+    rows, cols = -(-h // tile), -(-w // tile)
+    values = np.arange(256)
+    moves = np.zeros((rows, cols, 256), np.float32)
+    for y, x in np.ndindex(rows, cols):
+        window = luma[y * tile:(y + 1) * tile, x * tile:(x + 1) * tile]
+        histogram = np.bincount(window.astype(np.uint8).ravel(), minlength=256)
+        cdf = np.cumsum(histogram) / window.size
+        shift = amount * rng.choice([-1, 1]) * rng.uniform(0.5, 1) * 4 * cdf * (1 - cdf)
+        inside = histogram > 0
+        target = np.interp(cdf + shift, cdf[inside], values[inside])
+        # The cap keeps pixels from jumping across gaps between two tones.
+        move = np.where((cdf > 0) & (cdf < 1), np.clip(target - values, -8, 8), 0)
+        moves[y, x] = np.convolve(move, np.ones(9) / 9, mode="same")
+
+    level = luma.astype(np.uint8)
+    fy, fx = (np.arange(h) + 0.5) / tile - 0.5, (np.arange(w) + 0.5) / tile - 0.5
+    y0, x0 = np.floor(fy).astype(int), np.floor(fx).astype(int)
+    wy, wx = (fy - y0).astype(np.float32)[:, None], (fx - x0).astype(np.float32)[None]
+    change = np.zeros_like(luma)
+    for dy, dx in np.ndindex(2, 2):
+        weight = (wy if dy else 1 - wy) * (wx if dx else 1 - wx)
+        yy = np.clip(y0 + dy, 0, rows - 1)[:, None]
+        change += weight * moves[yy, np.clip(x0 + dx, 0, cols - 1)[None], level]
+    return rgb + change[..., None]
+
+
+def gradients(plane):
+    p = np.pad(plane, 1, mode="edge")
+    return (p[1:-1, 2:] - p[1:-1, :-2]) / 2, (p[2:, 1:-1] - p[:-2, 1:-1]) / 2
+
+
+def shift_along_structure(rgb, amount, rng):
+    """Move detail by up to about `amount` pixels across the local edge direction.
+
+    The direction comes from the structure tensor (Gxx, Gxy, Gyy). How far and
+    which way varies smoothly over the image, so gradients change but lines
+    don't break.
+    """
+    if not amount:
+        return rgb
+    gx, gy = gradients(rgb @ LUMA)
+    gxx, gxy, gyy = (gaussian_blur(g, 2) for g in (gx * gx, gx * gy, gy * gy))
+    angle = 0.5 * np.arctan2(2 * gxy, gxx - gyy)
+    strength = np.hypot(gxx - gyy, 2 * gxy) / (gxx + gyy + 4)      # 1 on clean edges
+    wander = np.clip(grain_layer(gxx.shape, 4, rng) + grain_layer(gxx.shape, 3, rng), -2, 2) / 2
+    reach = amount * strength * wander
+    dx, dy = reach * np.cos(angle), reach * np.sin(angle)
+    out = np.empty_like(rgb)
+    for c in range(3):
+        gx, gy = gradients(rgb[..., c])
+        out[..., c] = rgb[..., c] + dx * gx + dy * gy    # first-order sub-pixel shift
+    return out
+
+
+def swap_patches(rgb, amount, rng, size=8):
+    """Swap the texture of small blocks for look-alikes from elsewhere.
+
+    Only texture with a close match takes part; blocks with one clear edge are
+    skipped, because moving a line even slightly shows. Colour stays in place,
+    and the swap fades towards the block's border.
+    """
+    rows, cols = rgb.shape[0] // size, rgb.shape[1] // size
+    if not amount or rows * cols < 16:
+        return rgb
+    def split(plane):
+        area = plane[:rows * size, :cols * size]
+        return area.reshape(rows, size, cols, size).swapaxes(1, 2).reshape(-1, size, size)
+
+    plane = rgb @ LUMA
+    luma = split(plane)
+    luma = luma - luma.mean((1, 2), keepdims=True)
+    spread = luma.std((1, 2))
+    gx, gy = gradients(plane)
+    gxx, gxy, gyy = (split(g).mean((1, 2)) for g in (gx * gx, gx * gy, gy * gy))
+    one_direction = np.hypot(gxx - gyy, 2 * gxy) / (gxx + gyy + 1e-6)
+    textured = np.flatnonzero((spread > 1.5) & (one_direction < 0.7))
+    if len(textured) < 16:
+        return rgb
+
+    # Approximate nearest neighbours: after sorting by a random projection,
+    # similar blocks sit close together. Several projections catch most of them.
+    n = len(textured)
+    key = luma[textured].reshape(n, size // 2, 2, size // 2, 2).mean((2, 4)).reshape(n, -1)
+    best, donor = np.full(n, np.inf, np.float32), np.zeros(n, int)
+    for _ in range(6):
+        order = np.argsort(key @ rng.standard_normal(key.shape[1], dtype=np.float32))
+        for step in (1, 2, 3, 4):
+            a, b = order[:-step], order[step:]
+            error = ((key[a] - key[b]) ** 2).mean(1)
+            for here, there in ((a, b), (b, a)):
+                better = error < best[here]
+                best[here[better]], donor[here[better]] = error[better], there[better]
+
+    source = textured[donor]
+    error = np.sqrt(((luma[textured] - luma[source]) ** 2).mean((1, 2)))
+    chosen = np.argsort(error / spread[textured])[:int(round(amount * n))]
+    chosen = chosen[error[chosen] < 6]               # grey levels
+    ramp = np.sin((np.arange(size) + 0.5) * np.pi / size).astype(np.float32) ** 0.5
+    change = np.zeros_like(luma)
+    change[textured[chosen]] = np.outer(ramp, ramp) * (luma[source[chosen]] - luma[textured[chosen]])
+    out = rgb.copy()
+    out[:rows * size, :cols * size] += (
+        change.reshape(rows, cols, size, size).swapaxes(1, 2).reshape(rows * size, cols * size, 1))
+    return out
+
+
+def change_structure(rgb, args, rng):
+    rgb = rotate_channels(rgb, args.rotate)
+    rgb = remap_ranks(rgb, args.remap, rng)
+    rgb = shift_along_structure(rgb, args.shift, rng)
+    rgb = swap_patches(rgb, args.swap, rng)
+    return np.clip(rgb, 0, 255).astype(np.float32)
+
+
 # ------------------------------------------------------------------- layers
 
 def strength_map(luma, mask, args):
@@ -282,6 +431,48 @@ def survival(before, after, layers, args):
     return percent(found.sum(), made.sum()), table
 
 
+def statistics(pixels):
+    """The four statistics that the structure step is meant to move."""
+    rgb = pixels.astype(np.float32)
+    luma = rgb @ LUMA
+    covariance = np.cov(rgb.reshape(-1, 3).T.astype(np.float64), bias=True)
+
+    level = (luma / 256 * 32).astype(int)            # grey-level co-occurrence
+    pairs = [level[:, :-1] * 32 + level[:, 1:], (level[:-1] * 32 + level[1:])]
+    glcm = sum(np.bincount(p.ravel(), minlength=1024) for p in pairs).astype(float)
+
+    gx, gy = gradients(luma)
+    tensor = np.array([(gx * gx).mean(), (gx * gy).mean(), (gy * gy).mean()], np.float64)
+
+    h, w = (n // 32 * 32 for n in luma.shape)
+    tiles = luma[:h, :w].reshape(h // 32, 32, w // 32, 32).swapaxes(1, 2).reshape(-1, 1024)
+    ranks = np.sort(tiles, axis=1)[:, 64::128] if len(tiles) else np.zeros((1, 8))
+    return covariance, glcm / max(glcm.sum(), 1), tensor, ranks
+
+
+def moved(before, after):
+    """How far each statistic moved: percent, and grey levels for the last."""
+    def relative(a, b):                              # None on flat images
+        size = np.linalg.norm(a)
+        return float(100 * np.linalg.norm(a - b) / size) if size > 0.5 else None
+    return [relative(before[0], after[0]), float(50 * np.abs(before[1] - after[1]).sum()),
+            relative(before[2], after[2]), float(np.abs(before[3] - after[3]).mean())]
+
+
+def structure_change(original, out, args):
+    """Each statistic's move from the original, as saved and after a re-save."""
+    def load(pixels, *qualities):
+        for quality in qualities:
+            buf = io.BytesIO()
+            Image.fromarray(pixels).save(buf, "JPEG", quality=quality)
+            pixels = np.asarray(Image.open(buf).convert("RGB"))
+        return statistics(pixels)
+    q = args.test_quality
+    # Re-saving both sides leaves out what JPEG itself would have changed.
+    return list(zip(moved(load(original), load(out, args.quality)),
+                    moved(load(original, q), load(out, args.quality, q))))
+
+
 def similarity(a, b):
     """SSIM of two luma planes in 0..255; 100 means identical."""
     blur = lambda x: gaussian_blur(x, 1.5)
@@ -330,9 +521,8 @@ def resample(img, scale):
     return img.resize(small, Image.Resampling.LANCZOS).resize(img.size, Image.Resampling.LANCZOS)
 
 
-def filter_file(path, args):
-    """Filter one file. Returns (output path, stats)."""
-    rng = np.random.default_rng(args.seed)
+def prepare(path, args):
+    """Everything before the grain. Returns (original, base image, save options)."""
     with open_image(path) as src:
         src = ImageOps.exif_transpose(src)           # honour camera rotation
         opts = {}
@@ -342,8 +532,26 @@ def filter_file(path, args):
         if exif and len(exif) < 65000:               # JPEG's limit for EXIF
             opts["exif"] = exif
         source = to_rgb(src)
-
     base = camera_colour(np.asarray(resample(source, args.resample), np.float32), args)
+    return source, change_structure(base, args, np.random.default_rng(args.seed)), opts
+
+
+def filter_file(path, args, cache=None):
+    """Filter one file. Returns (output path, stats).
+
+    Pass the same dict as `cache` to reuse the slow first half between calls
+    that only change the grain.
+    """
+    cache = {} if cache is None else cache
+    key = (str(path), args.seed, args.resample, args.demosaic, args.bayer, args.camera,
+           args.ccm_strength, str(args.ccm), args.rotate, args.remap, args.shift, args.swap)
+    if cache.get("key") != key:
+        cache.clear()
+        cache["value"] = prepare(path, args)
+        cache["key"] = key
+    source, base, opts = cache["value"]
+    rng = np.random.default_rng(None if args.seed is None else args.seed + 1)
+
     luma = base @ LUMA / 255
     gain = strength_map(luma, edge_mask(luma, args.sigma, args.edge_percent), args)
     window = centre_window(gain.shape)
@@ -359,6 +567,7 @@ def filter_file(path, args):
     original = np.asarray(source, np.float32)[window]
     stats = {"survival": overall, "layers": table,
              "similarity": similarity(original @ LUMA, out[window].astype(np.float32) @ LUMA),
+             "structure": structure_change(np.asarray(source)[window], out[window], args),
              "source": source, "pixels": out,
              "map": to_uint8(255 * gain / max(args.edge, args.smooth, 1e-6))}
     kept = "no change applied" if overall is None else (
@@ -368,6 +577,11 @@ def filter_file(path, args):
         for octave, row in enumerate(table):
             cells = ["   -" if v is None else f"{v:3.0f}%" for v in row]
             print(f"  {2 << octave:2d}-{4 << octave:2d} px layer survives: luma {cells[0]}  colour {cells[1]}")
+    if args.verbose:
+        names = ("channel covariance", "co-occurrence (GLCM)", "gradient covariance", "local tones")
+        for name, unit, (now, later) in zip(names, ("%", "%", "%", " levels"), stats["structure"]):
+            if now is not None and later is not None:
+                print(f"  {name} moved {now:.1f}{unit}, after the re-save {later:.1f}{unit}")
     if args.save_mask:
         mask_path = path.with_name(f"{path.stem}_MASK.png")
         Image.fromarray(stats["map"]).save(mask_path)
@@ -405,6 +619,14 @@ def main():
                    help="0 is no colour matrix, 1 the full matrix (default 1)")
     p.add_argument("--ccm", type=float, nargs=9, metavar="M",
                    help="your own camera-to-sRGB matrix, row by row; put it after the images")
+    p.add_argument("--rotate", type=float, default=2,
+                   help="channel-space rotation in degrees (default 2)")
+    p.add_argument("--remap", type=float, default=0.04,
+                   help="rank shift for local histogram remapping, 0-0.3 (default 0.04)")
+    p.add_argument("--shift", type=float, default=0.3,
+                   help="directional shift across edges in pixels, 0-1 (default 0.3)")
+    p.add_argument("--swap", type=float, default=0.5,
+                   help="share of textured 8x8 blocks to swap for look-alikes, 0-1 (default 0.5)")
     p.add_argument("--edge-percent", type=float, default=10,
                    help="max share of pixels treated as edges (default 10)")
     p.add_argument("--sigma", type=float, default=1.0,
@@ -420,6 +642,7 @@ def main():
     limits = {"strength": (0, 20), "balance": (-1, 1), "colour": (0, 5), "edge": (0, 10),
               "smooth": (0, 10), "test_quality": (1, 100), "quality": (1, 100),
               "resample": (0.1, 1), "camera": (0, 1), "ccm_strength": (0, 1),
+              "rotate": (-20, 20), "remap": (0, 0.3), "shift": (0, 1), "swap": (0, 1),
               "edge_percent": (0, 100), "sigma": (0.1, 20)}
     for name, (low, high) in limits.items():
         if not low <= getattr(args, name) <= high:

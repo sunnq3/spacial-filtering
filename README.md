@@ -6,12 +6,16 @@ always saves the result as `<name>_FILTER.jpg`.
 1. The image is resampled, then partly blended with a simulated camera colour
    pipeline: Bayer mosaic, Malvar-He-Cutler or bilinear demosaicing, and a 3x3
    colour-correction matrix.
-2. Spatial filtering (Gaussian, Sobel, high-pass), local contrast and a logical
+2. Four structure steps move statistics rather than add noise: a near-identity
+   PCA rotation of the colour channels, local rank remapping, sub-pixel shifts
+   along the structure tensor, and swaps of small texture patches.
+3. Spatial filtering (Gaussian, Sobel, high-pass), local contrast and a logical
    edge mask decide how strongly each pixel may change.
-3. Soft grain is made in five layers, from 2-4 px to 32-64 px detail. Each is
+4. Soft grain is made in five layers, from 2-4 px to 32-64 px detail. Each is
    resampled to full size, and all are combined in Y, Cb and Cr.
-4. The JPG is re-saved in memory at lower quality to measure how much of every
-   layer is left. Coarse layers survive best; JPEG removes most fine colour.
+5. The JPG is re-saved in memory at lower quality to measure how much of every
+   layer is left, and how far channel covariance, GLCM co-occurrence, gradient
+   covariance and local tones moved from the original.
 
 ## Browser
 
@@ -30,6 +34,7 @@ To run it locally: `python -m http.server`, then open http://localhost:8000
 - `--strength 1` sets the overall size of the change
 - `--balance 0.3` runs from -1 (fine) to 1 (coarse); coarse survives better
 - `--colour 0.4`, `--edge 2` and `--smooth 0.6` set where the change goes
+- `--rotate 2`, `--remap 0.04`, `--shift 0.3` and `--swap 0.5` set the structure steps
 - `--test-quality 75` sets the JPEG quality used to measure survival
 - `--camera 0.3`, `--demosaic`, `--bayer`, `--ccm-strength` and `--ccm` control the
   camera step, and `--resample 0.9` the resampling
