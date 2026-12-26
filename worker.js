@@ -30,20 +30,20 @@ def preview(path):
         img.save(buf, "PNG")
         return buf.getvalue()
 
-def run(name, data, strength, edge_percent, sigma, noise, mono, seed, want_source):
+def run(name, data, edge, smooth, survive, resample, edge_percent, sigma, seed, want_source):
     shutil.rmtree(WORK, ignore_errors=True)
     WORK.mkdir()
     path = WORK / name
     path.write_bytes(data.to_bytes())
-    args = argparse.Namespace(strength=strength, edge_percent=edge_percent, sigma=sigma,
-                              noise=noise, mono=mono, seed=seed, save_mask=True)
+    args = argparse.Namespace(edge=edge, smooth=smooth, survive=survive, resample=resample,
+                              edge_percent=edge_percent, sigma=sigma, quality=95,
+                              seed=seed, save_mask=True)
     try:
         source = preview(path) if want_source else None
-        saved = edge_noise.filter_file(path, args)
+        saved, stats = edge_noise.filter_file(path, args)
         mask = path.with_name(path.stem + "_MASK.png")
-        with Image.open(mask) as m:
-            coverage = float((np.array(m) > 0).mean() * 100)
-        return saved.name, saved.read_bytes(), preview(saved), mask.read_bytes(), source, coverage
+        return (saved.name, saved.read_bytes(), mask.read_bytes(), source,
+                stats["edge_blocks"], stats["survival"])
     finally:
         shutil.rmtree(WORK, ignore_errors=True)
 `;
@@ -80,13 +80,14 @@ onmessage = async ({ data: job }) => {
       heifReady = true;
     }
     const run = py.globals.get("run");
-    const result = run(job.name, new Uint8Array(job.bytes), job.strength, job.edgePercent,
-      job.sigma, job.noise, job.mono, job.seed, job.wantSource);
-    const [name, output, outputPreview, mask, source, coverage] =
+    const result = run(job.name, new Uint8Array(job.bytes), job.edge, job.smooth, job.survive,
+      job.resample, job.edgePercent, job.sigma, job.seed, job.wantSource);
+    const [name, output, mask, source, edgeBlocks, survival] =
       result.toJs({ create_pyproxies: false });
     result.destroy();
     run.destroy();
-    postMessage({ type: "done", id: job.id, name, output, outputPreview, mask, source, coverage });
+    postMessage({ type: "done", id: job.id, name, output, mask, source, edgeBlocks, survival,
+      survive: job.survive });
   } catch (e) {
     postMessage({ type: "error", id: job.id, message: reason(e) });
   }

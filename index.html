@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Edge Noise</title>
-<meta name="description" content="Add noise only to the edges of an image, in your browser.">
+<meta name="description" content="Modify the mid-frequency DCT coefficients of an image, in your browser.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='none' stroke='%23c2410c' stroke-width='3' stroke-dasharray='2 1'/></svg>">
 <style>
   :root {
@@ -33,23 +33,21 @@
   #views label { cursor: pointer; padding: 8px 16px; border-radius: 6px; }
   #views input { position: absolute; opacity: 0; pointer-events: none; }
   #views label:has(:checked) { background: var(--panel); font-weight: 600; }
+  aside > * { flex-shrink: 0; }
   aside { background: var(--panel); padding: 24px; display: flex; flex-direction: column; gap: 20px; height: 100dvh; overflow-y: auto; }
   h1 { font-size: 22px; margin: 0 0 4px; }
   p { margin: 0; color: var(--muted); }
   .row { display: flex; justify-content: space-between; }
   output { font-variant-numeric: tabular-nums; color: var(--muted); }
   input[type=range] { width: 100%; accent-color: var(--accent); margin: 8px 0 0; height: 24px; }
-  select, button, .button { font: inherit; width: 100%; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--line);
+  button, .button { font: inherit; width: 100%; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--line);
     background: var(--panel); color: var(--text); text-align: center; text-decoration: none; cursor: pointer; }
-  select { margin-top: 6px; text-align: left; }
-  .check { display: flex; gap: 8px; align-items: center; }
-  .check input { accent-color: var(--accent); width: 18px; height: 18px; margin: 0; }
   #save { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; overflow-wrap: anywhere; }
   #save:not([href]) { opacity: .45; pointer-events: none; }
   #status { min-height: 3em; overflow-wrap: anywhere; }
   #status.bad { color: var(--accent); }
   .actions { display: grid; gap: 8px; margin-top: auto; }
-  :is(select, button, .button, input, #drop):focus-visible, #views label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+  :is(button, .button, input, #drop):focus-visible, #views label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
   @media (max-width: 760px) {
     body { grid-template-columns: minmax(0, 1fr); }
     main { height: 58dvh; }
@@ -74,29 +72,32 @@
 <aside>
   <header>
     <h1>Edge Noise</h1>
-    <p>Adds noise only where an image has edges. Images stay on your device.</p>
+    <p>Shifts mid-frequency 8×8 DCT coefficients, harder at edges. Saves a JPG. Images stay on your device.</p>
   </header>
   <div>
-    <div class="row"><label for="strength">Strength</label><output id="strength-out"></output></div>
-    <input type="range" id="strength" min="0" max="200" value="40">
+    <div class="row"><label for="edge">Edge strength</label><output id="edge-out"></output></div>
+    <input type="range" id="edge" min="0" max="6" step="0.25" value="2">
   </div>
   <div>
-    <div class="row"><label for="edge">Edge coverage limit</label><output id="edge-out"></output></div>
-    <input type="range" id="edge" min="1" max="50" value="10">
+    <div class="row"><label for="smooth">Smooth-area strength</label><output id="smooth-out"></output></div>
+    <input type="range" id="smooth" min="0" max="4" step="0.25" value="1">
+  </div>
+  <div>
+    <div class="row"><label for="survive">Survive JPEG quality</label><output id="survive-out"></output></div>
+    <input type="range" id="survive" min="30" max="95" step="5" value="75">
+  </div>
+  <div>
+    <div class="row"><label for="resample">Resample through</label><output id="resample-out"></output></div>
+    <input type="range" id="resample" min="50" max="100" step="5" value="90">
+  </div>
+  <div>
+    <div class="row"><label for="percent">Edge coverage limit</label><output id="percent-out"></output></div>
+    <input type="range" id="percent" min="1" max="50" step="1" value="10">
   </div>
   <div>
     <div class="row"><label for="sigma">Ignore fine detail</label><output id="sigma-out"></output></div>
     <input type="range" id="sigma" min="0.5" max="5" step="0.1" value="1">
   </div>
-  <div>
-    <label for="noise">Noise type</label>
-    <select id="noise">
-      <option value="gaussian">Gaussian</option>
-      <option value="uniform">Uniform</option>
-      <option value="salt-pepper">Salt and pepper</option>
-    </select>
-  </div>
-  <label class="check"><input type="checkbox" id="mono">Same noise on every colour channel</label>
   <p id="status" role="status">Loading the image engine…</p>
   <div class="actions">
     <a id="save" class="button">Download</a>
@@ -147,8 +148,8 @@ function run() {
   say(ready ? "Filtering…" : "Loading the image engine…");
   worker.postMessage({
     id: ++jobId, name: image.name, bytes: image.bytes, seed: image.seed, wantSource: !urls.source,
-    strength: +$("strength").value, edgePercent: +$("edge").value, sigma: +$("sigma").value,
-    noise: $("noise").value, mono: $("mono").checked,
+    edge: +$("edge").value, smooth: +$("smooth").value, survive: +$("survive").value,
+    resample: $("resample").value / 100, edgePercent: +$("percent").value, sigma: +$("sigma").value,
   });
 }
 
@@ -169,13 +170,13 @@ worker.onmessage = ({ data: m }) => {
 
   if (m.source) setUrl("source", m.source);
   setUrl("mask", m.mask);
-  const type = MIME[m.name.split(".").pop().toLowerCase()] || "application/octet-stream";
-  setUrl("file", m.output, type);
-  setUrl("output", m.outputPreview || m.output, m.outputPreview ? "image/png" : type);
-  $("save").href = urls.file;
+  setUrl("output", m.output, "image/jpeg");
+  $("save").href = urls.output;
   $("save").download = m.name;
   $("save").textContent = `Download ${m.name}`;
-  say(`Noise on ${m.coverage.toFixed(1)}% of pixels.`);
+  say(m.survival === undefined || m.survival === null ? "No change applied: both strengths are 0."
+    : `${m.survival.toFixed(0)}% of changes survive a re-save at JPEG quality ${m.survive}. ` +
+      `${m.edgeBlocks.toFixed(0)}% of blocks are edges.`);
   show();
 };
 worker.onerror = () => {
@@ -253,14 +254,16 @@ async function load(file) {
   run();
 }
 
+const FORMAT = {
+  edge: (v) => `${v}×`, smooth: (v) => (v ? `${v}×` : "Off"), survive: (v) => v,
+  resample: (v) => (v === 100 ? "Off" : `${v}%`), percent: (v) => `${v}%`, sigma: (v) => v.toFixed(1),
+};
 function labels() {
-  $("strength-out").value = $("strength").value;
-  $("edge-out").value = `${$("edge").value}%`;
-  $("sigma-out").value = (+$("sigma").value).toFixed(1);
+  for (const id in FORMAT) $(`${id}-out`).value = FORMAT[id](+$(id).value);
 }
 labels();
 
-for (const id of ["strength", "edge", "sigma", "noise", "mono"]) {
+for (const id in FORMAT) {
   $(id).addEventListener("input", () => {
     labels();
     clearTimeout(timer);

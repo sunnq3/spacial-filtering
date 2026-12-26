@@ -1,8 +1,12 @@
 # spacial-filtering
 
-Adds noise only to the high-frequency edge regions of an image, using spatial
-filtering (Gaussian, Sobel, high-pass) and a logical edge mask. The result is
-saved as `<name>_FILTER`.
+Shifts the mid-frequency 8x8 DCT coefficients of an image. Spatial filtering
+(Gaussian, Sobel, high-pass) and a logical mask find the edges, which get a
+stronger change than smooth areas. The image is resampled first, and the result
+is always saved as `<name>_FILTER.jpg`.
+
+The shifts are multiples of JPEG's quantization steps on JPEG's own 8x8 grid, so
+they survive recompression at the chosen quality.
 
 ## Browser
 
@@ -16,6 +20,8 @@ To run it locally: `python -m http.server`, then open http://localhost:8000
 ## Command line
 
     pip install pillow numpy
-    python edge_noise.py photo.jpg --save-mask
+    python edge_noise.py photo.png --save-mask
 
-`python edge_noise.py --help` lists the options.
+- `--edge 2` and `--smooth 1` set the levels; `--smooth 0` limits changes to edges
+- `--survive 75` sets the JPEG quality the changes should survive
+- `--resample 0.9` sets the resampling scale; the output keeps the original size

@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Apply noise strictly to the high-frequency edge regions of an image.
+"""Modify the mid-frequency 8x8 DCT coefficients of an image, guided by edges.
 
 Pipeline
-  1. Spatial filtering  Gaussian low-pass, Sobel gradient, high-pass residual
-  2. Logical masking    edge = (gradient is strong) AND (high-pass is strong)
-  3. Localized noise    output = noisy where edge is True, original elsewhere
+  1. Resampling         scale down and back to the original size
+  2. Spatial filtering  Gaussian low-pass, Sobel gradient, high-pass residual
+  3. Logical masking    edge = (gradient is strong) AND (high-pass is strong)
+  4. DCT modification   shift mid-frequency luma coefficients in every 8x8 block,
+                        with one level for edge blocks and one for smooth blocks
+  5. JPEG output        saved as <name>_FILTER.jpg
 
-    python edge_noise.py photo.jpg            ->  photo_FILTER.jpg
-    python edge_noise.py *.png --strength 60 --edge-percent 15 --save-mask
+Shifts are multiples of the JPEG quantization step at --survive quality, on
+JPEG's own 8x8 grid, so recompressing at that quality doesn't round them away.
+
+    python edge_noise.py photo.png            ->  photo_FILTER.jpg
+    python edge_noise.py *.png --edge 3 --smooth 1.5 --save-mask
 
 Requires:  pip install pillow numpy
 Optional:  pip install pillow-heif  (HEIC/HEIF)
@@ -20,7 +26,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageOps, ImageSequence
+from PIL import Image, ImageOps
 
 try:
     import pillow_heif
@@ -30,8 +36,26 @@ except ImportError:
 
 RAW_EXTS = {".arw", ".cr2", ".cr3", ".dng", ".nef", ".nrw", ".orf", ".pef",
             ".raf", ".raw", ".rw2", ".srw"}
-ANIMATED = {"GIF", "WEBP", "PNG", "TIFF"}
-HIGH_DEPTH = {"I", "F", "I;16", "I;16L", "I;16B", "I;16N"}
+LUMA = np.float32([0.299, 0.587, 0.114])
+
+# Standard JPEG luminance quantization table (quality 50).
+Q50 = np.array([[16, 11, 10, 16, 24, 40, 51, 61],
+                [12, 12, 14, 19, 26, 58, 60, 55],
+                [14, 13, 16, 24, 40, 57, 69, 56],
+                [14, 17, 22, 29, 51, 87, 80, 62],
+                [18, 22, 37, 56, 68, 109, 103, 77],
+                [24, 35, 55, 64, 81, 104, 113, 92],
+                [49, 64, 78, 87, 103, 121, 120, 101],
+                [72, 92, 95, 98, 112, 100, 103, 99]])
+
+# Mid band: diagonals 3-5 of the 8x8 block (0 is the average, 14 the finest).
+_v, _u = np.mgrid[:8, :8]
+MID = (_u + _v >= 3) & (_u + _v <= 5)
+
+# Orthonormal DCT-II matrix: coefficients = D @ block @ D.T
+DCT = np.sqrt(2 / 8) * np.cos((2 * _u + 1) * _v * np.pi / 16)
+DCT[0] /= np.sqrt(2)
+DCT = DCT.astype(np.float32)
 
 
 # ---------------------------------------------------------------- filtering
@@ -86,58 +110,65 @@ def edge_mask(gray, sigma, edge_percent, floor=0.01):
     return np.logical_and(strong_gradient, high_frequency)
 
 
-# -------------------------------------------------------------------- noise
+# ---------------------------------------------------------------------- DCT
 
-def add_noise(colour, mask, strength, scale, kind, mono, rng):
-    """Return `colour` (H, W, C) with noise added only where mask is True."""
-    n, channels = int(mask.sum()), colour.shape[2]
-    shape = (n, 1 if mono else channels)
-    amplitude = strength / 255 * scale
-    original = colour[mask].astype(np.float64)
-
-    if kind == "gaussian":
-        noisy = original + rng.normal(0, amplitude, shape)
-    elif kind == "uniform":
-        noisy = original + rng.uniform(-amplitude, amplitude, shape)
-    else:  # salt & pepper: strength is the share of edge pixels replaced
-        hit = rng.random(shape) < min(strength / 255, 1)
-        noisy = np.where(hit, np.where(rng.random(shape) < 0.5, 0, scale), original)
-
-    if np.issubdtype(colour.dtype, np.integer):
-        noisy = np.rint(np.clip(noisy, 0, scale))
-    out = colour.copy()
-    out[mask] = noisy.astype(colour.dtype)   # pixels outside the mask untouched
-    return out
+def to_blocks(plane):
+    """Split a 2-D array into (rows, cols, 8, 8), replicating the borders."""
+    h, w = plane.shape
+    p = np.pad(plane, ((0, -h % 8), (0, -w % 8)), mode="edge")
+    return p.reshape(p.shape[0] // 8, 8, p.shape[1] // 8, 8).swapaxes(1, 2)
 
 
-def process(img, args, rng):
-    """Filter one frame. Returns (output image, boolean mask)."""
-    if img.mode in HIGH_DEPTH:                       # 16/32-bit greyscale
-        data, colours = np.array(img)[..., None], 1
-        if data.dtype.kind == "f":
-            scale = float(np.nanmax(np.abs(data))) or 1.0
-        else:
-            scale = max(65535, int(data.max()))
-    else:
-        has_alpha = "A" in img.getbands() or "transparency" in img.info
-        base = "L" if img.mode in ("1", "L", "LA") else "RGB"
-        mode = {"L": "LA", "RGB": "RGBA"}[base] if has_alpha else base
-        img = img.convert(mode)
-        data = np.array(img).reshape(img.height, img.width, -1)
-        colours, scale = len(base), 255
+def from_blocks(blocks, shape):
+    rows, cols = blocks.shape[:2]
+    return blocks.swapaxes(1, 2).reshape(rows * 8, cols * 8)[:shape[0], :shape[1]]
 
-    colour = data[..., :colours]
-    weights = np.float32([0.299, 0.587, 0.114] if colours == 3 else [1.0])
-    gray = np.nan_to_num(colour.astype(np.float32) @ weights / scale)
-    mask = edge_mask(gray, args.sigma, args.edge_percent)
-    if data.shape[2] > colours:                      # skip invisible pixels
-        mask = np.logical_and(mask, data[..., colours] > 0)
 
-    data = data.copy()
-    data[..., :colours] = add_noise(colour, mask, args.strength, scale,
-                                    args.noise, args.mono, rng)
-    out = Image.fromarray(data[..., 0] if data.shape[2] == 1 else data)
-    return out, mask
+def forward_dct(plane):
+    return DCT @ to_blocks(plane) @ DCT.T
+
+
+def inverse_dct(coefficients, shape):
+    return from_blocks(DCT.T @ coefficients @ DCT, shape)
+
+
+def quant_steps(quality):
+    """JPEG luminance quantization steps at a quality from 1 to 100."""
+    scale = 5000 / quality if quality < 50 else 200 - 2 * quality
+    return np.clip((Q50 * scale + 50) // 100, 1, 255).astype(np.float32)
+
+
+def modify_mid_band(rgb, edge_blocks, args, rng):
+    """Shift mid-band coefficients. Returns (rgb, original DCT, shifts)."""
+    steps = quant_steps(args.survive) * MID
+    # Pure white, black and saturated colours would clip half of each change,
+    # so leave headroom of twice its RMS size in smooth areas.
+    room = min(2 * args.smooth * float(np.sqrt((steps**2).sum() / 64)), 100)
+    rgb = np.clip(rgb, room, 255 - room)
+    luma = rgb @ LUMA
+    coefficients = forward_dct(luma)
+
+    # Equal size with a random sign gives an even texture in every block.
+    signs = rng.integers(0, 2, coefficients.shape, dtype=np.int8) * 2 - 1
+    level = np.where(edge_blocks, args.edge, args.smooth).astype(np.float32)
+    shifts = signs * level[..., None, None] * steps
+
+    changed = inverse_dct(coefficients + shifts, luma.shape)
+    # Adding the same amount to R, G and B changes luma and leaves chroma alone.
+    return rgb + (changed - luma)[..., None], coefficients, shifts
+
+
+def survival(jpeg, quality, coefficients, shifts):
+    """Percent of shifts still at half size or more after recompression."""
+    moved = shifts != 0
+    if not moved.any():
+        return None
+    buf = io.BytesIO()
+    with Image.open(io.BytesIO(jpeg)) as img:
+        img.save(buf, "JPEG", quality=quality)
+    with Image.open(buf) as img:
+        after = forward_dct(np.asarray(img.convert("RGB"), np.float32) @ LUMA)
+    return float(np.mean((after - coefficients)[moved] / shifts[moved] >= 0.5) * 100)
 
 
 # ----------------------------------------------------------------- file I/O
@@ -146,109 +177,103 @@ def open_image(path):
     ext = path.suffix.lower()
     if ext == ".svg":
         import cairosvg
-        return Image.open(io.BytesIO(cairosvg.svg2png(url=str(path)))), None
+        return Image.open(io.BytesIO(cairosvg.svg2png(url=str(path))))
     if ext in RAW_EXTS:
         import rawpy
         with rawpy.imread(str(path)) as raw:
-            return Image.fromarray(raw.postprocess()), None
-    img = Image.open(path)
-    return img, "JPEG" if img.format == "MPO" else img.format
+            return Image.fromarray(raw.postprocess())
+    return Image.open(path)
 
 
-def save_image(frames, durations, src, fmt, path):
-    """Save in the source format, or as PNG if that format can't be written."""
-    first = frames[0]
-    opts = {}
-    if src.info.get("icc_profile") and src.mode != "CMYK":
-        opts["icc_profile"] = src.info["icc_profile"]
-    if src.info.get("exif"):
-        opts["exif"] = src.info["exif"]
-    if src.info.get("dpi"):
-        opts["dpi"] = src.info["dpi"]
-    if len(frames) > 1:
-        opts.update(save_all=True, append_images=frames[1:])
-        if fmt != "TIFF":
-            opts.update(duration=durations, loop=src.info.get("loop", 1 if fmt != "GIF" else None))
-            if opts["loop"] is None:
-                del opts["loop"]
-        if fmt == "GIF":
-            opts["disposal"] = 2
+def to_rgb(img):
+    """8-bit RGB. High bit depths are scaled; transparency goes over white."""
+    if img.mode[0] in "IF":
+        data = np.nan_to_num(np.array(img).astype(np.float32))
+        top = float(data.max())
+        if img.mode == "F":
+            full = 1.0 if top <= 1 else 255.0 if top <= 255 else top
+        else:
+            full = max(65535.0, top)
+        return Image.fromarray(np.uint8(np.clip(data / full, 0, 1) * 255 + 0.5)).convert("RGB")
+    if "A" in img.getbands() or "transparency" in img.info:
+        img = img.convert("RGBA")
+        return Image.alpha_composite(Image.new("RGBA", img.size, "white"), img).convert("RGB")
+    return img.convert("RGB")
 
-    extra = {"JPEG": {"quality": 95, "subsampling": 0},
-             "WEBP": {"lossless": True},
-             "JPEG2000": {"irreversible": False},
-             "AVIF": {"quality": 95},
-             "HEIF": {"quality": 95},
-             "ICO": {"sizes": [first.size]}}.get(fmt, {})
 
-    Image.init()
-    if fmt in Image.SAVE:
-        # Encode in memory so a failed attempt never leaves a broken file.
-        for image in (first, first.convert("1") if first.mode == "L" else None):
-            if image is None:
-                continue
-            try:
-                buf = io.BytesIO()
-                image.save(buf, format=fmt, **opts, **extra)
-                path.write_bytes(buf.getvalue())
-                return path
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
-    path = path.with_suffix(".png")
-    if first.mode == "F":
-        path = path.with_suffix(".tiff")
-    first.save(path)
-    return path
+def resample(img, scale):
+    """Scale down and back up, so every pixel is interpolated anew."""
+    if scale == 1:
+        return img
+    small = [max(1, round(n * scale)) for n in img.size]
+    return img.resize(small, Image.Resampling.LANCZOS).resize(img.size, Image.Resampling.LANCZOS)
 
 
 def filter_file(path, args):
+    """Filter one file. Returns (output path, stats)."""
     rng = np.random.default_rng(args.seed)
-    src, fmt = open_image(path)
-    with src:
-        if fmt in ANIMATED and getattr(src, "n_frames", 1) > 1:
-            frames, masks, durations = [], [], []
-            for frame in ImageSequence.Iterator(src):
-                out, mask = process(frame, args, rng)
-                frames.append(out)
-                masks.append(mask)
-                durations.append(frame.info.get("duration", 100))
-            src.seek(0)
-        else:
-            src = ImageOps.exif_transpose(src)       # honour camera rotation
-            out, mask = process(src, args, rng)
-            frames, masks, durations = [out], [mask], None
+    with open_image(path) as src:
+        src = ImageOps.exif_transpose(src)           # honour camera rotation
+        opts = {}
+        if src.info.get("icc_profile") and src.mode in ("RGB", "RGBA", "P"):
+            opts["icc_profile"] = src.info["icc_profile"]
+        exif = src.info.get("exif")
+        if exif and len(exif) < 65000:               # JPEG's limit for EXIF
+            opts["exif"] = exif
+        img = resample(to_rgb(src), args.resample)
 
-        target = path.with_name(f"{path.stem}_FILTER{path.suffix}")
-        saved = save_image(frames, durations, src, fmt, target)
+    rgb = np.asarray(img, np.float32)
+    mask = edge_mask(rgb @ LUMA / 255, args.sigma, args.edge_percent)
+    edge_blocks = to_blocks(mask).mean(axis=(2, 3)) >= 1 / 16
+    out, coefficients, shifts = modify_mid_band(rgb, edge_blocks, args, rng)
+    out = Image.fromarray(np.uint8(np.clip(np.rint(out), 0, 255)))
 
-    coverage = 100 * np.mean([m.mean() for m in masks])
-    print(f"{path} -> {saved}  (noise on {coverage:.1f}% of pixels)")
+    buf = io.BytesIO()
+    out.save(buf, "JPEG", quality=args.quality, subsampling=0, **opts)
+    saved = path.with_name(f"{path.stem}_FILTER.jpg")
+    saved.write_bytes(buf.getvalue())
+
+    stats = {"edge_blocks": float(edge_blocks.mean() * 100),
+             "survival": survival(buf.getvalue(), args.survive, coefficients, shifts)}
+    kept = "no change applied" if stats["survival"] is None else (
+        f"{stats['survival']:.0f}% of changes survive JPEG quality {args.survive}")
+    print(f"{path} -> {saved}  ({stats['edge_blocks']:.1f}% edge blocks, {kept})")
     if args.save_mask:
         mask_path = path.with_name(f"{path.stem}_MASK.png")
-        Image.fromarray(masks[0].astype(np.uint8) * 255).save(mask_path)
-        print(f"  edge mask -> {mask_path}")
-    return saved
+        big = np.repeat(np.repeat(edge_blocks, 8, 0), 8, 1)[:mask.shape[0], :mask.shape[1]]
+        Image.fromarray(big.astype(np.uint8) * 255).save(mask_path)
+        print(f"  edge blocks -> {mask_path}")
+    return saved, stats
 
 
 def main():
-    p = argparse.ArgumentParser(description="Apply noise only to the edges of an image.")
+    p = argparse.ArgumentParser(
+        description="Modify mid-frequency DCT coefficients, guided by an edge mask.")
     p.add_argument("images", nargs="+", type=Path)
-    p.add_argument("--strength", type=float, default=40,
-                   help="noise level on a 0-255 scale (default 40)")
+    p.add_argument("--edge", type=float, default=2,
+                   help="level in edge blocks, in quantization steps (default 2)")
+    p.add_argument("--smooth", type=float, default=1,
+                   help="level everywhere else; 0 limits changes to edges (default 1)")
+    p.add_argument("--survive", type=int, default=75,
+                   help="JPEG quality the changes should survive (default 75)")
+    p.add_argument("--resample", type=float, default=0.9,
+                   help="scale to resample through before returning to full size; "
+                        "1 turns it off (default 0.9)")
     p.add_argument("--edge-percent", type=float, default=10,
                    help="max share of pixels treated as edges (default 10)")
     p.add_argument("--sigma", type=float, default=1.0,
                    help="Gaussian sigma; higher ignores finer detail (default 1.0)")
-    p.add_argument("--noise", choices=["gaussian", "uniform", "salt-pepper"],
-                   default="gaussian")
-    p.add_argument("--mono", action="store_true",
-                   help="same noise value on every colour channel")
-    p.add_argument("--seed", type=int, help="make the noise repeatable")
+    p.add_argument("--quality", type=int, default=95,
+                   help="JPEG quality of the output file (default 95)")
+    p.add_argument("--seed", type=int, help="make the pattern repeatable")
     p.add_argument("--save-mask", action="store_true",
-                   help="also write the edge mask as <name>_MASK.png")
+                   help="also write the edge blocks as <name>_MASK.png")
     args = p.parse_args()
-    if args.sigma <= 0 or args.strength < 0 or not 0 <= args.edge_percent <= 100:
-        p.error("need sigma > 0, strength >= 0 and edge-percent within 0-100")
+    if (args.sigma <= 0 or args.edge < 0 or args.smooth < 0 or not 0 < args.resample <= 1
+            or not 0 <= args.edge_percent <= 100
+            or not 1 <= args.survive <= 100 or not 1 <= args.quality <= 100):
+        p.error("need sigma > 0, levels >= 0, resample in 0-1, edge-percent in 0-100, "
+                "and qualities in 1-100")
 
     failed = False
     for path in args.images:
