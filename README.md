@@ -1,29 +1,22 @@
 # spacial-filtering
 
-Hides tiny changes in every frequency layer of an image, in luma and colour, and
-always saves the result as `<name>_FILTER.jpg`.
+Hides small changes that last in every frequency layer of an image, and always
+saves the result as `<name>_FILTER.jpg`.
 
-1. The image is resampled, then partly blended with a simulated camera colour
-   pipeline: Bayer mosaic, Malvar-He-Cutler or bilinear demosaicing, and a 3x3
-   colour-correction matrix.
-2. The image is split into five detail layers and a base. Inside each one, five
-   structure steps move statistics rather than add noise: a near-identity PCA
-   rotation of the colour channels, local rank remapping, sub-pixel shifts along
-   the structure tensor, swaps of small texture patches, and a directional change
-   in the correlation between neighbouring pixels. A clarity pass then restores each
-   layer's own contrast and calms the coarse layers, which would look hazy.
-3. Spatial filtering (Gaussian, Sobel, high-pass), local contrast and a logical
-   edge mask decide how strongly each pixel may change.
-4. Soft grain is made in five layers, from 2-4 px to 32-64 px detail. Each is
-   resampled to full size, and all are combined in Y, Cb and Cr.
-5. The three finest layers are reshaped so their kurtosis matches the original. Then
-   the sharpness profile, the strength of detail at 24 sizes measured before any
-   change, is put back, including what saving as JPG takes away.
-6. The JPG is saved three times at quality 90 with 4:2:0 colour, so it barely
-   changes when saved again. That keeps error level analysis (ELA) low.
-7. The JPG is re-saved in memory at lower quality to measure how much of every
-   layer is left, and how far channel covariance, GLCM co-occurrence, gradient
-   covariance and local tones moved from the original.
+1. A smooth, non-rigid warp moves everything by a fraction of a pixel.
+2. The image is split into five detail layers and a base. In the middle layers the
+   singular values of every 8x8 RGB block are scaled at random, which makes existing
+   texture stronger or weaker without adding a pattern.
+3. Spatial filtering (Gaussian, Sobel, high-pass), local contrast and a logical edge
+   mask decide how strong the sensor noise is at each pixel.
+4. Red, green and blue are each multiplied by their own PRNU pattern, made in five
+   octaves from 2-4 px to 32-64 px, and merged again.
+5. The kurtosis of the three finest layers and the strength of detail at 24 sizes,
+   both measured before any change, are put back.
+6. The JPG is saved three times with random rounding in YCbCr. The repeats keep error
+   level analysis (ELA) low; the rounding keeps values from settling on one lattice.
+7. The result is re-saved at lower quality, and shrunk to half size and back, to
+   measure how much of each layer's change is still there.
 
 ## Browser
 
@@ -45,17 +38,11 @@ To run it locally: `python -m http.server`, then open http://localhost:8000
     pip install pillow numpy
     python edge_noise.py photo.png --verbose
 
-- `--strength 1` sets the overall size of the change
-- `--balance 0.3` runs from -1 (fine) to 1 (coarse); coarse survives better
-- `--colour 0.4`, `--edge 2` and `--smooth 0.6` set where the change goes
-- `--layers 1 1 1 1 1 1` scales everything per layer, fine to coarse, then the base
-- `--rotate 2`, `--remap 0.04`, `--shift 0.3` and `--swap 0.5` set the structure steps
-- `--relate 0.5` changes the correlation between neighbouring pixels: up along one
-  axis, down along the other
-- `--clarity 1` removes haze; lower lets tones and colours move further
-- `--sharpness 1` holds fine detail at the original's level
-- `--chroma full` keeps fine colour changes in the JPG, but raises ELA
-- `--quality 90`, `--settle 3` and `--kurtosis 1` control the output file
-- `--test-quality 75` sets the JPEG quality used to measure survival
-- `--camera 0.3`, `--demosaic`, `--bayer`, `--ccm-strength` and `--ccm` control the
-  camera step, and `--resample 1.1` the resampling
+- `--warp 0.4` is the average movement in pixels
+- `--jitter 0.25` is the random change of the singular values in the middle layers
+- `--prnu 1` is the sensor noise in percent of the brightness; `--size` runs from -1
+  (fine) to 1 (coarse), and `--edge 2` and `--smooth 0.6` set where it goes
+- `--layers 1 1 1 1 1` scales jitter and noise per layer, fine to coarse
+- `--sharpness 1` keeps the original's detail strength
+- `--quality 90` is the output file's JPEG quality, `--test-quality 75` the one used
+  to measure what is left

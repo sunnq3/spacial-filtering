@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Edge Noise</title>
-<meta name="description" content="Hide tiny changes in every frequency layer of an image, in your browser.">
+<meta name="description" content="Hide small changes that last in every frequency layer of an image, in your browser.">
 <meta name="theme-color" content="#15121d">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M2 4h12M2 8h8M2 12h4' stroke='%23a78bfa' stroke-width='2.5'/></svg>">
-<link rel="stylesheet" href="style.css?v=18">
+<link rel="stylesheet" href="style.css?v=19">
 </head>
 <body>
 <header id="bar">
@@ -54,10 +54,10 @@
           <tr><th scope="row">8–16 px</th><td><input type="range" id="layer2" min="0" max="3" step="0.1" value="1" aria-label="8–16 px layer strength"></td><td><output id="layer2-out" for="layer2"></output></td><td id="change2">–</td><td id="luma2">–</td><td id="colour2">–</td></tr>
           <tr><th scope="row">16–32 px</th><td><input type="range" id="layer3" min="0" max="3" step="0.1" value="1" aria-label="16–32 px layer strength"></td><td><output id="layer3-out" for="layer3"></output></td><td id="change3">–</td><td id="luma3">–</td><td id="colour3">–</td></tr>
           <tr><th scope="row">32–64 px</th><td><input type="range" id="layer4" min="0" max="3" step="0.1" value="1" aria-label="32–64 px layer strength"></td><td><output id="layer4-out" for="layer4"></output></td><td id="change4">–</td><td id="luma4">–</td><td id="colour4">–</td></tr>
-          <tr><th scope="row">Base</th><td><input type="range" id="layer5" min="0" max="3" step="0.1" value="1" aria-label="Base layer strength"></td><td><output id="layer5-out" for="layer5"></output></td><td id="change5">–</td><td id="luma5">–</td><td id="colour5">–</td></tr>
+          <tr><th scope="row">Base</th><td colspan="2">Warp only</td><td id="change5">–</td><td id="luma5">–</td><td id="colour5">–</td></tr>
         </tbody>
       </table>
-      <small>Strength scales every step inside that layer. Changed is in grey levels out of 255. Left is how much of the grain remains after the JPEG test.</small>
+      <small>Strength scales the jitter and noise in that layer. Changed is in levels out of 255. Left is how much of that change is still there after the JPEG test.</small>
     </section>
     <section class="panel" id="histogram">
       <h2>Histogram</h2>
@@ -89,97 +89,50 @@
 
 <aside aria-label="Settings">
     <section class="panel" id="scores">
-      <div><span id="survive-label">Survives JPEG 75</span><b id="survival">–</b><small id="survival-delta"></small></div>
+      <div><span id="survive-label">Left at JPEG 75</span><b id="survival">–</b><small id="survival-delta"></small></div>
+      <div><span>Left at half size</span><b id="shrunk">–</b><small id="shrunk-delta"></small></div>
       <div><span>Similar to original</span><b id="similarity">–</b><small id="similarity-delta"></small></div>
-      <div><span>Sharpness kept</span><b id="sharp">–</b><small id="sharp-delta"></small></div>
     </section>
     <section class="panel">
-      <h2>Grain</h2>
+      <h2>Changes that last</h2>
       <div class="ctls">
-      <div class="ctl"><label for="strength">Strength</label><output id="strength-out" for="strength"></output>
-        <input type="range" id="strength" min="0" max="4" step="0.1" value="1" aria-describedby="strength-hint">
-        <small id="strength-hint">Higher is easier to see. Lower stays closer to the original.</small></div>
-      <div class="ctl"><label for="balance">Fine or coarse</label><output id="balance-out" for="balance"></output>
-        <input type="range" id="balance" min="-1" max="1" step="0.1" value="0.3" aria-describedby="balance-hint">
-        <small id="balance-hint">Coarse survives JPEG much better. Fine is crisper but mostly lost.</small></div>
-      <div class="ctl"><label for="colour">Colour</label><output id="colour-out" for="colour"></output>
-        <input type="range" id="colour" min="0" max="2" step="0.1" value="0.4" aria-describedby="colour-hint">
-        <small id="colour-hint">Higher adds more colour change. Lower keeps it in brightness, which survives better.</small></div>
-      <div class="ctl"><label for="edge">Edges and texture</label><output id="edge-out" for="edge"></output>
-        <input type="range" id="edge" min="0" max="5" step="0.25" value="2" aria-describedby="edge-hint">
-        <small id="edge-hint">Higher puts more change where detail hides it.</small></div>
-      <div class="ctl"><label for="smooth">Smooth areas</label><output id="smooth-out" for="smooth"></output>
-        <input type="range" id="smooth" min="0" max="5" step="0.1" value="0.6" aria-describedby="smooth-hint">
-        <small id="smooth-hint">Higher shows first in skies and walls. 0 leaves them alone.</small></div>
-      <div class="ctl"><label for="test_quality">Test at JPEG quality</label><output id="test_quality-out" for="test_quality"></output>
-        <input type="range" id="test_quality" min="30" max="95" step="5" value="75" aria-describedby="test_quality-hint">
-        <small id="test_quality-hint">Doesn’t change the image, only the survival test. Lower is harsher.</small></div>
+        <div class="ctl"><label for="warp">Warp</label><output id="warp-out" for="warp"></output>
+          <input type="range" id="warp" min="0" max="2" step="0.1" value="0.4" aria-describedby="warp-hint">
+          <small id="warp-hint">Moves everything along a smooth, uneven field. Adds the most lasting change. Higher bends shapes further.</small></div>
+        <div class="ctl"><label for="jitter">Mid-band jitter</label><output id="jitter-out" for="jitter"></output>
+          <input type="range" id="jitter" min="0" max="100" step="5" value="25" aria-describedby="jitter-hint">
+          <small id="jitter-hint">Makes existing texture stronger or weaker, block by block. Survives best. High values look uneven.</small></div>
       </div>
     </section>
     <section class="panel">
-      <h2>Structure</h2>
+      <h2>Sensor noise (PRNU)</h2>
       <div class="ctls">
-<div class="ctl"><label for="relate">Neighbour correlation</label><output id="relate-out" for="relate"></output>
-        <input type="range" id="relate" min="0" max="100" step="5" value="50" aria-describedby="relate-hint">
-        <small id="relate-hint">Changes how each pixel relates to the ones next to it. Higher moves it further; near 100% fine texture looks directional.</small></div>
-      <div class="ctl"><label for="rotate">Channel rotation</label><output id="rotate-out" for="rotate"></output>
-        <input type="range" id="rotate" min="0" max="15" step="0.5" value="2" aria-describedby="rotate-hint">
-        <small id="rotate-hint">Moves channel covariance. Higher makes colours drift in hue; greys stay grey.</small></div>
-      <div class="ctl"><label for="remap">Tone remap</label><output id="remap-out" for="remap"></output>
-        <input type="range" id="remap" min="0" max="30" step="1" value="4" aria-describedby="remap-hint">
-        <small id="remap-hint">Moves local tones and co-occurrence. Higher makes areas uneven.</small></div>
-      <div class="ctl"><label for="shift">Directional shift</label><output id="shift-out" for="shift"></output>
-        <input type="range" id="shift" min="0" max="1" step="0.05" value="0.3" aria-describedby="shift-hint">
-        <small id="shift-hint">Moves gradient covariance. Near 1 outlines wobble.</small></div>
-      <div class="ctl"><label for="swap">Patch swaps</label><output id="swap-out" for="swap"></output>
-        <input type="range" id="swap" min="0" max="100" step="5" value="50" aria-describedby="swap-hint">
-        <small id="swap-hint">Swaps texture blocks for look-alikes. Moves the statistics only a little.</small></div>
+        <div class="ctl"><label for="prnu">Strength</label><output id="prnu-out" for="prnu"></output>
+          <input type="range" id="prnu" min="0" max="5" step="0.1" value="1" aria-describedby="prnu-hint">
+          <small id="prnu-hint">A separate pattern for red, green and blue, in percent of the brightness.</small></div>
+        <div class="ctl"><label for="size">Fine or coarse</label><output id="size-out" for="size"></output>
+          <input type="range" id="size" min="-1" max="1" step="0.1" value="0" aria-describedby="size-hint">
+          <small id="size-hint">Coarse survives JPEG and shrinking better, but shows as colour blotches in pale areas.</small></div>
+        <div class="ctl"><label for="edge">Edges and texture</label><output id="edge-out" for="edge"></output>
+          <input type="range" id="edge" min="0" max="5" step="0.25" value="2" aria-describedby="edge-hint">
+          <small id="edge-hint">Higher puts more noise where detail hides it.</small></div>
+        <div class="ctl"><label for="smooth">Smooth areas</label><output id="smooth-out" for="smooth"></output>
+          <input type="range" id="smooth" min="0" max="5" step="0.1" value="0.6" aria-describedby="smooth-hint">
+          <small id="smooth-hint">Higher shows first in skies and walls. 0 leaves them alone.</small></div>
       </div>
     </section>
     <section class="panel">
       <h2>Output</h2>
       <div class="ctls">
-      <div class="ctl"><label for="clarity">Clarity</label><output id="clarity-out" for="clarity"></output>
-        <input type="range" id="clarity" min="0" max="100" step="5" value="100" aria-describedby="clarity-hint">
-        <small id="clarity-hint">Higher removes haze by restoring contrast and calming coarse blotches. Lower lets colours and tones move further.</small></div>
-      <div class="ctl"><label for="sharpness">Sharpness</label><output id="sharpness-out" for="sharpness"></output>
-        <input type="range" id="sharpness" min="50" max="150" step="5" value="100" aria-describedby="sharpness-hint">
-        <small id="sharpness-hint">100% copies the original’s sharpness at every detail size, measured before anything changes. Higher is crisper, lower is softer.</small></div>
-      <div class="ctl"><label for="quality">Saved JPG quality</label><output id="quality-out" for="quality"></output>
-        <input type="range" id="quality" min="75" max="98" step="1" value="90" aria-describedby="quality-hint">
-        <small id="quality-hint">ELA is lowest when a tool tests at this same quality. Lower makes smaller files with less fine detail.</small></div>
-      <div class="ctl"><label for="settle">Settling saves</label><output id="settle-out" for="settle"></output>
-        <input type="range" id="settle" min="1" max="6" step="1" value="3" aria-describedby="settle-hint">
-        <small id="settle-hint">Saves this many times until the JPG stops changing. Higher lowers ELA.</small></div>
-      <div class="ctl"><label for="chroma">Colour detail</label>
-        <select id="chroma"><option value="half">Standard (4:2:0)</option><option value="full">Full (4:4:4)</option></select>
-        <small>Full keeps fine changes between colour channels, but raises ELA.</small></div>
-      <div class="ctl"><label for="kurtosis">Kurtosis match</label><output id="kurtosis-out" for="kurtosis"></output>
-        <input type="range" id="kurtosis" min="0" max="100" step="5" value="100" aria-describedby="kurtosis-hint">
-        <small id="kurtosis-hint">Higher brings fine-detail kurtosis back to the original, which also restores sharpness lost in resampling.</small></div>
-      </div>
-    </section>
-    <section class="panel">
-      <h2>Resampling and camera</h2>
-      <div class="ctls">
-      <div class="ctl"><label for="resample">Resample through</label><output id="resample-out" for="resample"></output>
-        <input type="range" id="resample" min="50" max="150" step="5" value="110" aria-describedby="resample-hint">
-        <small id="resample-hint">Above 100% recalculates every pixel but keeps detail. Below 100% loses detail. 100% turns it off.</small></div>
-      <div class="ctl"><label for="camera">Camera effect</label><output id="camera-out" for="camera"></output>
-        <input type="range" id="camera" min="0" max="100" step="5" value="30" aria-describedby="camera-hint">
-        <small id="camera-hint">Higher adds more of the Bayer look, with colour fringes at sharp edges.</small></div>
-      <div class="ctl"><label for="ccm_strength">Colour matrix</label><output id="ccm_strength-out" for="ccm_strength"></output>
-        <input type="range" id="ccm_strength" min="0" max="100" step="5" value="100" aria-describedby="ccm_strength-hint">
-        <small id="ccm_strength-hint">Higher mixes red, green and blue more. Overall colours stay the same.</small></div>
-      <div class="ctl"><label for="demosaic">Demosaic</label>
-        <select id="demosaic"><option value="malvar">Malvar-He-Cutler</option><option value="bilinear">Bilinear</option></select>
-        <small>Malvar is sharper. Bilinear is softer with more fringes.</small></div>
-      <div class="ctl"><label for="edge_percent">Edge coverage limit</label><output id="edge_percent-out" for="edge_percent"></output>
-        <input type="range" id="edge_percent" min="1" max="50" step="1" value="10" aria-describedby="edge_percent-hint">
-        <small id="edge_percent-hint">Higher counts more of the image as edges.</small></div>
-      <div class="ctl"><label for="sigma">Ignore fine detail</label><output id="sigma-out" for="sigma"></output>
-        <input type="range" id="sigma" min="0.5" max="5" step="0.1" value="1" aria-describedby="sigma-hint">
-        <small id="sigma-hint">Higher counts only large, clear edges.</small></div>
+        <div class="ctl"><label for="sharpness">Sharpness</label><output id="sharpness-out" for="sharpness"></output>
+          <input type="range" id="sharpness" min="50" max="150" step="5" value="100" aria-describedby="sharpness-hint">
+          <small id="sharpness-hint">100% copies the original’s sharpness at every detail size. Higher is crisper, lower is softer.</small></div>
+        <div class="ctl"><label for="quality">Saved JPG quality</label><output id="quality-out" for="quality"></output>
+          <input type="range" id="quality" min="75" max="98" step="1" value="90" aria-describedby="quality-hint">
+          <small id="quality-hint">ELA is lowest when a tool tests at this same quality. Lower makes smaller files.</small></div>
+        <div class="ctl"><label for="test_quality">Test at JPEG quality</label><output id="test_quality-out" for="test_quality"></output>
+          <input type="range" id="test_quality" min="30" max="95" step="5" value="75" aria-describedby="test_quality-hint">
+          <small id="test_quality-hint">Doesn’t change the image, only the first score. Lower is harsher.</small></div>
       </div>
     </section>
 </aside>
@@ -189,6 +142,6 @@
   <span id="probe"></span>
   <span id="info"></span>
 </footer>
-<script type="module" src="app.js?v=18"></script>
+<script type="module" src="app.js?v=19"></script>
 </body>
 </html>

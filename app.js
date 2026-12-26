@@ -10,15 +10,12 @@ const MAX_VIEW = 12e6;            // pixels kept for display; the saved file is 
 const times = (v) => (v ? `${v}×` : "Off");
 const percent = (v) => (v ? `${v}%` : "Off");
 const FORMAT = {
-  strength: times, colour: times, smooth: times, edge: times, test_quality: String,
-  balance: (v) => (v ? `${v > 0 ? "Coarse" : "Fine"} ${Math.abs(v)}` : "Even"),
-  rotate: (v) => (v ? `${v}°` : "Off"), remap: percent, shift: (v) => (v ? `${v} px` : "Off"), swap: percent,
-  resample: (v) => (v === 100 ? "Off" : `${v}%`), camera: percent, ccm_strength: percent,
-  edge_percent: (v) => `${v}%`, sigma: (v) => v.toFixed(1),
-  relate: percent, clarity: percent, sharpness: (v) => `${v}%`, quality: String, settle: String, kurtosis: percent,
+  warp: (v) => (v ? `${v} px` : "Off"), jitter: percent, prnu: percent,
+  size: (v) => (v ? `${v > 0 ? "Coarse" : "Fine"} ${Math.abs(v)}` : "Even"), edge: times, smooth: times,
+  sharpness: (v) => `${v}%`, quality: String, test_quality: String,
 };
-const PERCENT = new Set(["relate", "clarity", "sharpness", "kurtosis", "remap", "swap", "resample", "camera", "ccm_strength"]);
-const layerIds = Array.from({ length: LAYERS }, (_, i) => `layer${i}`);
+const PERCENT = new Set(["jitter", "sharpness"]);
+const layerIds = Array.from({ length: LAYERS - 1 }, (_, i) => `layer${i}`);
 
 function paintSlider(el) {
   el.style.setProperty("--p", `${(100 * (el.value - el.min)) / (el.max - el.min)}%`);
@@ -27,13 +24,12 @@ function paintSlider(el) {
 function labels() {
   for (const id in FORMAT) $(`${id}-out`).value = FORMAT[id](+$(id).value);
   for (const id of layerIds) $(`${id}-out`).value = (+$(id).value).toFixed(1);
-  $("ccm_strength").disabled = $("demosaic").disabled = $("camera").value === "0";
   document.querySelectorAll("input[type=range]").forEach(paintSlider);
 }
 
 // -------------------------------------------------------------- worker
 
-const worker = new Worker("worker.js?v=18", { type: "module" });
+const worker = new Worker("worker.js?v=19", { type: "module" });
 let engine = null;                // how far loading the engine has come
 let image = null;                 // { name, bytes, seed, decoded }
 let last = null;                  // previous scores, to show what a slider did
@@ -93,7 +89,7 @@ function run() {
     started = performance.now();
     progress(0, "Starting");
   } else if (engine) progress(engine.done, engine.step, true);
-  const options = { seed: image.seed, demosaic: $("demosaic").value, chroma: $("chroma").value, layers: layerIds.map((id) => +$(id).value) };
+  const options = { seed: image.seed, layers: layerIds.map((id) => +$(id).value) };
   for (const id in FORMAT) options[id] = $(id).value / (PERCENT.has(id) ? 100 : 1);
   worker.postMessage({ id: ++jobId, name: image.name, bytes: image.bytes, wantSource: !image.loaded, options });
 }
@@ -182,8 +178,8 @@ function fillTable(id, names, rows, text) {
 
 function clearResults() {
   last = null;
-  for (const id of ["survival", "similarity", "sharp", "mean-a", "std-a", "mean-b", "std-b"]) $(id).textContent = "–";
-  $("survival-delta").textContent = $("similarity-delta").textContent = $("sharp-delta").textContent = "";
+  for (const id of ["survival", "shrunk", "similarity", "mean-a", "std-a", "mean-b", "std-b"]) $(id).textContent = "–";
+  $("survival-delta").textContent = $("similarity-delta").textContent = $("shrunk-delta").textContent = "";
   for (let i = 0; i < LAYERS; i++) {
     for (const id of ["change", "luma", "colour"]) cell(id + i, null, String, () => 0);
   }
@@ -196,31 +192,29 @@ function clearResults() {
 
 function showResults(m) {
   const none = m.survival === undefined || m.survival === null;
-  $("survive-label").textContent = `Survives JPEG ${m.quality}`;
+  $("survive-label").textContent = `Left at JPEG ${m.quality}`;
   $("survival").textContent = none ? "None" : `${Math.round(m.survival)}%`;
   $("similarity").textContent = `${Math.round(m.similarity)}%`;
+  $("shrunk").textContent = none ? "None" : `${Math.round(m.shrunk)}%`;
   delta("survival-delta", m.survival ?? 0, last?.survival);
+  delta("shrunk-delta", m.shrunk ?? 0, last?.shrunk);
   delta("similarity-delta", m.similarity, last?.similarity);
   profile = m.profile;
   paintProfile();
-  $("sharp").textContent = m.sharpness ? `${Math.round(m.sharpness)}%` : "–";
-  delta("sharp-delta", m.sharpness ?? 0, last?.sharpness);
-  last = { survival: m.survival ?? 0, similarity: m.similarity, sharpness: m.sharpness ?? 0 };
+  last = { survival: m.survival ?? 0, shrunk: m.shrunk ?? 0, similarity: m.similarity };
 
   for (let i = 0; i < LAYERS; i++) {
-    const [luma, colour] = m.layers?.[i] || [];
-    cell(`change${i}`, m.layerChange[i], (v) => v.toFixed(2), (v) => v * 20);
+    const [levels, luma, colour] = m.layers?.[i] || [];
+    cell(`change${i}`, levels, (v) => v.toFixed(2), (v) => v * 12);
     cell(`luma${i}`, luma, (v) => `${Math.round(v)}%`, (v) => v);
     cell(`colour${i}`, colour, (v) => `${Math.round(v)}%`, (v) => v);
   }
-  fillTable("structure", ["Channel covariance", "Co-occurrence", "Gradient covariance", "Local tones",
-    "Neighbour pixels", "Pixel pairs"], m.structure,
-    (v, i) => v.toFixed(1) + (["%", "%", "%", " lv", " pt", "%"][i]));
-  fillTable("forensics", ["ELA at 95", "ELA at 90", "Kurtosis 2–4 px", "Kurtosis 4–8 px", "Kurtosis 8–16 px", "Fine contrast"],
-    [...m.ela, ...m.kurtosis, [m.contrast ? 100 : null, m.contrast]],
-    (v, i) => (i === 5 ? `${Math.round(v)}%` : v.toFixed(i < 2 ? 2 : 1)));
+  fillTable("structure", ["Channel covariance", "Co-occurrence", "Neighbour pixels", "Pixel pairs"], m.structure,
+    (v, i) => v.toFixed(1) + (i === 2 ? " pt" : "%"));
+  fillTable("forensics", ["ELA at 95", "ELA at 90", "Kurtosis 2–4 px", "Kurtosis 4–8 px", "Kurtosis 8–16 px"],
+    [...m.ela, ...m.kurtosis], (v, i) => v.toFixed(i < 2 ? 2 : 1));
   const seconds = ((performance.now() - started) / 1000).toFixed(1);
-  say(none ? "No grain applied. Raise Strength, Edges or Smooth areas. Pure black and white are left alone."
+  say(none ? "Nothing changed. Raise Warp, Mid-band jitter or Sensor noise."
     : `Done in ${seconds} s`);
 }
 
@@ -576,7 +570,7 @@ async function load(file) {
 
 // ------------------------------------------------------------ controls
 
-const settings = [...Object.keys(FORMAT), "demosaic", "chroma", ...layerIds];
+const settings = [...Object.keys(FORMAT), ...layerIds];
 for (const id of settings) {
   $(id).addEventListener("input", () => {
     labels();
@@ -586,8 +580,7 @@ for (const id of settings) {
 }
 $("reset").addEventListener("click", () => {
   for (const id of settings) {
-    if ($(id).type === "range") $(id).value = $(id).defaultValue;
-    else $(id).selectedIndex = 0;
+    $(id).value = $(id).defaultValue;
   }
   labels();
   run();
