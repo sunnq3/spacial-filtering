@@ -79,7 +79,7 @@ input:disabled, select:disabled { opacity: .4; }
 @keyframes blink { 50% { opacity: .2; } }
 @media (prefers-reduced-motion: reduce) { #status.busy::before { animation: none; } }
 
-@media (max-width: 1380px) {
+@media (max-width: 1430px) {
   #lower { grid-template-columns: 1fr 1fr; }
   #mixer { grid-column: 1 / -1; }
 }
