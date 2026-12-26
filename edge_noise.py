@@ -47,7 +47,7 @@ def convolve_1d(img, kernel, axis):
     for i, weight in enumerate(kernel[::-1]):
         window = [slice(None), slice(None)]
         window[axis] = slice(i, i + n)
-        out += weight * padded[tuple(window)]
+        out += float(weight) * padded[tuple(window)]
     return out
 
 
@@ -127,8 +127,8 @@ def process(img, args, rng):
         colours, scale = len(base), 255
 
     colour = data[..., :colours]
-    weights = [0.299, 0.587, 0.114] if colours == 3 else [1.0]
-    gray = np.nan_to_num(colour.astype(np.float64) @ weights / scale)
+    weights = np.float32([0.299, 0.587, 0.114] if colours == 3 else [1.0])
+    gray = np.nan_to_num(colour.astype(np.float32) @ weights / scale)
     mask = edge_mask(gray, args.sigma, args.edge_percent)
     if data.shape[2] > colours:                      # skip invisible pixels
         mask = np.logical_and(mask, data[..., colours] > 0)
@@ -227,6 +227,7 @@ def filter_file(path, args):
         mask_path = path.with_name(f"{path.stem}_MASK.png")
         Image.fromarray(masks[0].astype(np.uint8) * 255).save(mask_path)
         print(f"  edge mask -> {mask_path}")
+    return saved
 
 
 def main():

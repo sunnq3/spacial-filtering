@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edge Noise</title>
+<meta name="description" content="Add noise only to the edges of an image, in your browser.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='none' stroke='%23c2410c' stroke-width='3' stroke-dasharray='2 1'/></svg>">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#f1f1f0, #1b1b1b);
+    --panel: light-dark(#fff, #262626);
+    --stage: light-dark(#dcdcda, #111);
+    --text: light-dark(#1c1c1c, #ececec);
+    --muted: light-dark(#5c5c5c, #a6a6a6);
+    --line: light-dark(#cfcfcc, #3d3d3d);
+    --accent: light-dark(#b93a0a, #ff8a57);
+    --on-accent: light-dark(#fff, #1b1b1b);
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; min-height: 100dvh; display: grid; grid-template-columns: minmax(0, 1fr) 320px;
+         background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, sans-serif; }
+  main { display: grid; grid-template-rows: minmax(0, 1fr) auto; height: 100dvh; background: var(--stage); }
+  #stage { display: grid; place-items: center; min-height: 0; padding: 20px; position: relative; }
+  #stage.over { outline: 3px solid var(--accent); outline-offset: -8px; }
+  #view { max-width: 100%; max-height: 100%; min-height: 0; object-fit: contain; }
+  #drop { text-align: center; cursor: pointer; padding: 48px 32px; border: 2px dashed var(--muted); border-radius: 8px; max-width: 420px; }
+  #drop strong { display: block; font-size: 20px; margin-bottom: 6px; }
+  #drop span { color: var(--muted); }
+  #views { display: flex; justify-content: center; gap: 4px; padding: 0 20px 20px; border: 0; margin: 0; }
+  #views label { cursor: pointer; padding: 8px 16px; border-radius: 6px; }
+  #views input { position: absolute; opacity: 0; pointer-events: none; }
+  #views label:has(:checked) { background: var(--panel); font-weight: 600; }
+  aside { background: var(--panel); padding: 24px; display: flex; flex-direction: column; gap: 20px; height: 100dvh; overflow-y: auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p { margin: 0; color: var(--muted); }
+  .row { display: flex; justify-content: space-between; }
+  output { font-variant-numeric: tabular-nums; color: var(--muted); }
+  input[type=range] { width: 100%; accent-color: var(--accent); margin: 8px 0 0; height: 24px; }
+  select, button, .button { font: inherit; width: 100%; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--line);
+    background: var(--panel); color: var(--text); text-align: center; text-decoration: none; cursor: pointer; }
+  select { margin-top: 6px; text-align: left; }
+  .check { display: flex; gap: 8px; align-items: center; }
+  .check input { accent-color: var(--accent); width: 18px; height: 18px; margin: 0; }
+  #save { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; overflow-wrap: anywhere; }
+  #save:not([href]) { opacity: .45; pointer-events: none; }
+  #status { min-height: 3em; overflow-wrap: anywhere; }
+  #status.bad { color: var(--accent); }
+  .actions { display: grid; gap: 8px; margin-top: auto; }
+  :is(select, button, .button, input, #drop):focus-visible, #views label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+  @media (max-width: 760px) {
+    body { grid-template-columns: minmax(0, 1fr); }
+    main { height: 58dvh; }
+    aside { height: auto; padding: 20px; }
+    #stage { padding: 12px; }
+    #views { padding: 0 12px 12px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <div id="stage">
+    <label id="drop" for="file"><strong>Choose an image</strong><span>or drop or paste one here</span></label>
+    <img id="view" alt="" hidden>
+  </div>
+  <fieldset id="views" hidden aria-label="View">
+    <label><input type="radio" name="view" value="source">Original</label>
+    <label><input type="radio" name="view" value="mask">Edges</label>
+    <label><input type="radio" name="view" value="output" checked>Filtered</label>
+  </fieldset>
+</main>
+<aside>
+  <header>
+    <h1>Edge Noise</h1>
+    <p>Adds noise only where an image has edges. Images stay on your device.</p>
+  </header>
+  <div>
+    <div class="row"><label for="strength">Strength</label><output id="strength-out"></output></div>
+    <input type="range" id="strength" min="0" max="200" value="40">
+  </div>
+  <div>
+    <div class="row"><label for="edge">Edge coverage limit</label><output id="edge-out"></output></div>
+    <input type="range" id="edge" min="1" max="50" value="10">
+  </div>
+  <div>
+    <div class="row"><label for="sigma">Ignore fine detail</label><output id="sigma-out"></output></div>
+    <input type="range" id="sigma" min="0.5" max="5" step="0.1" value="1">
+  </div>
+  <div>
+    <label for="noise">Noise type</label>
+    <select id="noise">
+      <option value="gaussian">Gaussian</option>
+      <option value="uniform">Uniform</option>
+      <option value="salt-pepper">Salt and pepper</option>
+    </select>
+  </div>
+  <label class="check"><input type="checkbox" id="mono">Same noise on every colour channel</label>
+  <p id="status" role="status">Loading the image engine…</p>
+  <div class="actions">
+    <a id="save" class="button">Download</a>
+    <button id="pick" type="button">Choose image</button>
+    <input type="file" id="file" hidden>
+  </div>
+</aside>
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
+               bmp: "image/bmp", avif: "image/avif", ico: "image/x-icon" };
+const RAW = /\.(arw|cr2|cr3|dng|nef|nrw|orf|pef|raf|raw|rw2|srw)$/i;
+
+const worker = new Worker("worker.js", { type: "module" });
+let image = null;              // { name, bytes, seed }
+let urls = {};                 // source / mask / output object URLs
+let ready = false, dead = false, busy = false, queued = false, jobId = 0, loadId = 0, timer;
+
+function say(text, bad = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("bad", bad);
+}
+
+function setUrl(key, data, type = "image/png") {
+  if (urls[key]) URL.revokeObjectURL(urls[key]);
+  urls[key] = data ? URL.createObjectURL(new Blob([data], { type })) : null;
+}
+
+function show() {
+  const key = document.querySelector("[name=view]:checked").value;
+  const url = urls[key] || urls.source;
+  $("view").hidden = !url;
+  if (url) $("view").src = url;
+  $("view").alt = { source: "Original image", mask: "Edge mask", output: "Filtered image" }[key];
+}
+
+function disableSave() {
+  $("save").removeAttribute("href");
+  $("save").textContent = "Download";
+}
+
+// Only one job runs at a time; changes made meanwhile collapse into one rerun.
+function run() {
+  if (!image || dead) return;
+  disableSave();
+  if (busy) { queued = true; return; }
+  busy = true;
+  say(ready ? "Filtering…" : "Loading the image engine…");
+  worker.postMessage({
+    id: ++jobId, name: image.name, bytes: image.bytes, seed: image.seed, wantSource: !urls.source,
+    strength: +$("strength").value, edgePercent: +$("edge").value, sigma: +$("sigma").value,
+    noise: $("noise").value, mono: $("mono").checked,
+  });
+}
+
+worker.onmessage = ({ data: m }) => {
+  if (m.type === "ready") {
+    ready = true;
+    say(busy ? "Filtering…" : "Ready.");
+    return;
+  }
+  if (m.type === "fatal") {
+    dead = true;
+    say(`The image engine didn't load (${m.message}). Check your connection and reload the page.`, true);
+    return;
+  }
+  busy = false;
+  if (queued) { queued = false; run(); return; }
+  if (m.type === "error") { retryDecoded(m.message); return; }
+
+  if (m.source) setUrl("source", m.source);
+  setUrl("mask", m.mask);
+  const type = MIME[m.name.split(".").pop().toLowerCase()] || "application/octet-stream";
+  setUrl("file", m.output, type);
+  setUrl("output", m.outputPreview || m.output, m.outputPreview ? "image/png" : type);
+  $("save").href = urls.file;
+  $("save").download = m.name;
+  $("save").textContent = `Download ${m.name}`;
+  say(`Noise on ${m.coverage.toFixed(1)}% of pixels.`);
+  show();
+};
+worker.onerror = () => {
+  dead = true;
+  say("The image engine didn't load. Check your connection and reload the page.", true);
+};
+
+// Pyodide's Pillow lacks some decoders (AVIF, for one). If the browser can
+// read the file, hand Python a PNG of it instead.
+async function retryDecoded(message) {
+  const failed = image;
+  if (!failed.decoded) {
+    say("Decoding with the browser…");
+    try {
+      const png = await rasterise(new File([failed.bytes], failed.name));
+      const bytes = await png.arrayBuffer();
+      if (image !== failed) return;
+      image = { ...failed, name: png.name, bytes, decoded: true };
+      setUrl("source", bytes);
+      show();
+      run();
+      return;
+    } catch {
+      if (image !== failed) return;
+    }
+  }
+  say(`Couldn't process ${failed.name}: ${message}. If it's a valid image, try edge_noise.py on it.`, true);
+}
+
+// Draw a file with the browser and return it as a PNG.
+async function rasterise(file) {
+  const svg = /\.svg$/i.test(file.name);
+  const url = URL.createObjectURL(new Blob([file], svg ? { type: "image/svg+xml" } : {}));
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalWidth || 1024;
+    canvas.height = img.naturalHeight || 1024;
+    canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((done) => canvas.toBlob(done, "image/png"));
+    return new File([blob], file.name.replace(/(\.[^.]*)?$/, ".png"));
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function load(file) {
+  if (!file) return;
+  if (RAW.test(file.name)) {
+    say("Camera RAW doesn't work in the browser. Use edge_noise.py for this file, or export it as TIFF.", true);
+    return;
+  }
+  const id = ++loadId;
+  disableSave();
+  say("Reading the image…");
+  let bytes, name;
+  try {
+    if (/\.svg$/i.test(file.name)) file = await rasterise(file);
+    name = file.name;
+    bytes = await file.arrayBuffer();
+  } catch {
+    say(`Couldn't read ${file.name}.`, true);
+    return;
+  }
+  if (id !== loadId) return;
+  image = { name, bytes, seed: Math.floor(Math.random() * 2 ** 31) };
+  for (const key of Object.keys(urls)) setUrl(key, null);
+  const type = MIME[name.split(".").pop().toLowerCase()];
+  if (type) setUrl("source", bytes, type);
+  $("drop").hidden = true;
+  $("views").hidden = false;
+  show();
+  run();
+}
+
+function labels() {
+  $("strength-out").value = $("strength").value;
+  $("edge-out").value = `${$("edge").value}%`;
+  $("sigma-out").value = (+$("sigma").value).toFixed(1);
+}
+labels();
+
+for (const id of ["strength", "edge", "sigma", "noise", "mono"]) {
+  $(id).addEventListener("input", () => {
+    labels();
+    clearTimeout(timer);
+    timer = setTimeout(run, 200);
+  });
+}
+$("views").addEventListener("change", show);
+$("pick").addEventListener("click", () => $("file").click());
+$("file").addEventListener("change", (e) => { load(e.target.files[0]); e.target.value = ""; });
+addEventListener("paste", (e) => load(e.clipboardData.files[0]));
+addEventListener("dragover", (e) => { e.preventDefault(); $("stage").classList.add("over"); });
+addEventListener("dragleave", (e) => { if (!e.relatedTarget) $("stage").classList.remove("over"); });
+addEventListener("drop", (e) => {
+  e.preventDefault();
+  $("stage").classList.remove("over");
+  load(e.dataTransfer.files[0]);
+});
+</script>
+</body>
+</html>
