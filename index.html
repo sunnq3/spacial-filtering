@@ -7,15 +7,15 @@
 <meta name="description" content="Split a photo into red, green and blue, change each on its own and merge them, in your browser.">
 <meta name="theme-color" content="#15121d">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M2 4h12M2 8h8M2 12h4' stroke='%23a78bfa' stroke-width='2.5'/></svg>">
-<link rel="stylesheet" href="style.css?v=20">
+<link rel="stylesheet" href="style.css?v=21">
 </head>
 <body>
 <header id="bar">
   <h1>Edge Noise</h1>
   <button id="pick" type="button">Open image</button>
   <a id="save" class="button primary">Save JPG</a>
-  <button id="reset" type="button">Reset settings</button>
-  <div class="group" id="channels" role="radiogroup" aria-label="Channel">
+  <button id="reset" type="button">Reset all</button>
+  <div class="group" id="view" role="radiogroup" aria-label="Channel">
     <label><input type="radio" name="channel" value="-1" checked><span>RGB</span></label>
     <label><input type="radio" name="channel" value="0"><span><i class="dot r"></i>Red</span></label>
     <label><input type="radio" name="channel" value="1"><span><i class="dot g"></i>Green</span></label>
@@ -55,12 +55,12 @@
       <table>
         <thead><tr><th scope="col">Detail</th><th scope="col" colspan="2">Strength</th><th scope="col">Changed</th><th scope="col">Red left</th><th scope="col">Green left</th><th scope="col">Blue left</th></tr></thead>
         <tbody>
-          <tr><th scope="row">2–4 px</th><td><input type="range" id="layer0" min="0" max="3" step="0.1" value="1" aria-label="2–4 px layer strength"></td><td><output id="layer0-out" for="layer0"></output></td><td id="change0">–</td><td id="red0">–</td><td id="green0">–</td><td id="blue0">–</td></tr>
-          <tr><th scope="row">4–8 px</th><td><input type="range" id="layer1" min="0" max="3" step="0.1" value="1" aria-label="4–8 px layer strength"></td><td><output id="layer1-out" for="layer1"></output></td><td id="change1">–</td><td id="red1">–</td><td id="green1">–</td><td id="blue1">–</td></tr>
-          <tr><th scope="row">8–16 px</th><td><input type="range" id="layer2" min="0" max="3" step="0.1" value="1" aria-label="8–16 px layer strength"></td><td><output id="layer2-out" for="layer2"></output></td><td id="change2">–</td><td id="red2">–</td><td id="green2">–</td><td id="blue2">–</td></tr>
-          <tr><th scope="row">16–32 px</th><td><input type="range" id="layer3" min="0" max="3" step="0.1" value="1" aria-label="16–32 px layer strength"></td><td><output id="layer3-out" for="layer3"></output></td><td id="change3">–</td><td id="red3">–</td><td id="green3">–</td><td id="blue3">–</td></tr>
-          <tr><th scope="row">32–64 px</th><td><input type="range" id="layer4" min="0" max="3" step="0.1" value="1" aria-label="32–64 px layer strength"></td><td><output id="layer4-out" for="layer4"></output></td><td id="change4">–</td><td id="red4">–</td><td id="green4">–</td><td id="blue4">–</td></tr>
-          <tr><th scope="row">Base</th><td colspan="2">Warp only</td><td id="change5">–</td><td id="red5">–</td><td id="green5">–</td><td id="blue5">–</td></tr>
+          <tr><th scope="row">2–4 px</th><td><input type="range" id="layer0" min="0" max="3" step="0.1" value="1" aria-label="2–4 px layer strength"></td><td></td><td id="change0">–</td><td id="red0">–</td><td id="green0">–</td><td id="blue0">–</td></tr>
+          <tr><th scope="row">4–8 px</th><td><input type="range" id="layer1" min="0" max="3" step="0.1" value="1" aria-label="4–8 px layer strength"></td><td></td><td id="change1">–</td><td id="red1">–</td><td id="green1">–</td><td id="blue1">–</td></tr>
+          <tr><th scope="row">8–16 px</th><td><input type="range" id="layer2" min="0" max="3" step="0.1" value="1" aria-label="8–16 px layer strength"></td><td></td><td id="change2">–</td><td id="red2">–</td><td id="green2">–</td><td id="blue2">–</td></tr>
+          <tr><th scope="row">16–32 px</th><td><input type="range" id="layer3" min="0" max="3" step="0.1" value="1" aria-label="16–32 px layer strength"></td><td></td><td id="change3">–</td><td id="red3">–</td><td id="green3">–</td><td id="blue3">–</td></tr>
+          <tr><th scope="row">32–64 px</th><td><input type="range" id="layer4" min="0" max="3" step="0.1" value="1" aria-label="32–64 px layer strength"></td><td></td><td id="change4">–</td><td id="red4">–</td><td id="green4">–</td><td id="blue4">–</td></tr>
+          <tr><th scope="row">Base</th><td colspan="2">–</td><td id="change5">–</td><td id="red5">–</td><td id="green5">–</td><td id="blue5">–</td></tr>
         </tbody>
       </table>
       <small>Strength scales the jitter and noise in that layer. Changed is in levels out of 255. Left is how much of that change is still there after the JPEG test.</small>
@@ -100,12 +100,26 @@
       <div><span>Similar to original</span><b id="similarity">–</b><small id="similarity-delta"></small></div>
     </section>
     <section class="panel">
-      <h2>Changes that last</h2>
+      <h2>Whole-image statistics</h2>
       <div class="ctls">
-        <div class="ctl"><label for="warp">Warp</label><output id="warp-out" for="warp"></output>
+        <div class="ctl"><label for="tones">Global tones</label>
+          <input type="range" id="tones" min="0" max="8" step="0.5" value="2" aria-describedby="tones-hint">
+          <small id="tones-hint">Reshapes the overall tone distribution. Brightness and contrast stay the same. High values shift skin and skies.</small></div>
+        <div class="ctl"><label for="scales">Across scales</label>
+          <input type="range" id="scales" min="0" max="60" step="5" value="15" aria-describedby="scales-hint">
+          <small id="scales-hint">Changes how strongly coarse detail predicts fine detail in the same place. High values look patchy.</small></div>
+        <div class="ctl"><label for="channels">Between channels</label>
+          <input type="range" id="channels" min="0" max="60" step="5" value="20" aria-describedby="channels-hint">
+          <small id="channels-hint">Changes how closely red, green and blue move together in every layer. High values tint edges.</small></div>
+      </div>
+    </section>
+    <section class="panel">
+      <h2>Local changes</h2>
+      <div class="ctls">
+        <div class="ctl"><label for="warp">Warp</label>
           <input type="range" id="warp" min="0" max="2" step="0.1" value="0.4" aria-describedby="warp-hint">
           <small id="warp-hint">Moves everything along a smooth, uneven field. Adds the most lasting change. Higher bends shapes further.</small></div>
-        <div class="ctl"><label for="jitter">Mid-band jitter</label><output id="jitter-out" for="jitter"></output>
+        <div class="ctl"><label for="jitter">Mid-band jitter</label>
           <input type="range" id="jitter" min="0" max="100" step="5" value="25" aria-describedby="jitter-hint">
           <small id="jitter-hint">Makes each channel’s existing texture stronger or weaker, block by block. High values look uneven.</small></div>
       </div>
@@ -113,16 +127,16 @@
     <section class="panel">
       <h2>Sensor noise (PRNU)</h2>
       <div class="ctls">
-        <div class="ctl"><label for="prnu">Strength</label><output id="prnu-out" for="prnu"></output>
+        <div class="ctl"><label for="prnu">Strength</label>
           <input type="range" id="prnu" min="0" max="5" step="0.1" value="1" aria-describedby="prnu-hint">
           <small id="prnu-hint">Every channel is multiplied by its own pattern, in percent of its brightness.</small></div>
-        <div class="ctl"><label for="size">Fine or coarse</label><output id="size-out" for="size"></output>
+        <div class="ctl"><label for="size">Fine or coarse</label>
           <input type="range" id="size" min="-1" max="1" step="0.1" value="-0.5" aria-describedby="size-hint">
           <small id="size-hint">Coarse survives JPEG and shrinking better, but shows as colour blotches in pale areas.</small></div>
-        <div class="ctl"><label for="edge">Edges and texture</label><output id="edge-out" for="edge"></output>
+        <div class="ctl"><label for="edge">Edges and texture</label>
           <input type="range" id="edge" min="0" max="5" step="0.25" value="1.5" aria-describedby="edge-hint">
           <small id="edge-hint">Higher puts more noise where detail hides it.</small></div>
-        <div class="ctl"><label for="smooth">Smooth areas</label><output id="smooth-out" for="smooth"></output>
+        <div class="ctl"><label for="smooth">Smooth areas</label>
           <input type="range" id="smooth" min="0" max="5" step="0.1" value="0.6" aria-describedby="smooth-hint">
           <small id="smooth-hint">Higher shows first in skies and walls. 0 leaves them alone.</small></div>
       </div>
@@ -130,13 +144,13 @@
     <section class="panel">
       <h2>Output</h2>
       <div class="ctls">
-        <div class="ctl"><label for="sharpness">Sharpness</label><output id="sharpness-out" for="sharpness"></output>
+        <div class="ctl"><label for="sharpness">Sharpness</label>
           <input type="range" id="sharpness" min="50" max="150" step="5" value="100" aria-describedby="sharpness-hint">
           <small id="sharpness-hint">100% copies the original’s sharpness at every detail size. Higher is crisper, lower is softer.</small></div>
-        <div class="ctl"><label for="quality">Saved JPG quality</label><output id="quality-out" for="quality"></output>
+        <div class="ctl"><label for="quality">Saved JPG quality</label>
           <input type="range" id="quality" min="75" max="98" step="1" value="95" aria-describedby="quality-hint">
           <small id="quality-hint">High values keep the photo’s own fine grain. ELA is lowest when a tool tests at this same quality.</small></div>
-        <div class="ctl"><label for="test_quality">Test at JPEG quality</label><output id="test_quality-out" for="test_quality"></output>
+        <div class="ctl"><label for="test_quality">Test at JPEG quality</label>
           <input type="range" id="test_quality" min="30" max="95" step="5" value="75" aria-describedby="test_quality-hint">
           <small id="test_quality-hint">Doesn’t change the image, only the first score. Lower is harsher.</small></div>
       </div>
@@ -148,6 +162,6 @@
   <span id="probe"></span>
   <span id="info"></span>
 </footer>
-<script type="module" src="app.js?v=20"></script>
+<script type="module" src="app.js?v=21"></script>
 </body>
 </html>

@@ -242,6 +242,93 @@ def jitter_layers(channel, args, seed):
 
 # ---------------------------------------------------------------- sensor noise
 
+# ------------------------------------------------------ whole-image statistics
+
+def tone_curve(planes, amount, rng):
+    """Move the global tone distribution along a smooth random curve.
+
+    `amount` is the RMS change in levels. The curve is fitted to this image's
+    own histogram so that mean and contrast stay exactly the same: nothing gets
+    brighter, darker or hazier. All channels get the same offset at each pixel,
+    so colours stay put. Black and white are pinned.
+    """
+    luma = sum(p * w for p, w in zip(planes, LUMA.tolist()))
+    t = np.linspace(0, 1, 256)
+    share = np.histogram(luma, 256, (0, 255))[0] / luma.size
+    waves = np.sin(np.pi * np.arange(1, 7)[:, None] * t)
+    # Weights for the six waves with no effect on the mean or on the contrast.
+    limits = np.stack([waves @ share, waves @ (share * (t - (share * t).sum()))])
+    free = np.linalg.svd(limits)[2][2:]
+    curve = rng.standard_normal(4) @ free @ waves
+    curve *= amount / max(float(np.sqrt((curve**2 * share).sum())), 1e-6)
+    # Never steeper than half a level per level, which would show as banding.
+    curve *= min(1, 0.5 / max(float(np.abs(np.diff(curve)).max()), 1e-6))
+    offset = np.interp(luma, t * 255, curve).astype(np.float32)
+    return [p + offset for p in planes]
+
+
+def local_energy(bands):
+    """Log of the local detail strength, over all channels of one layer."""
+    return np.log(np.sqrt(gaussian_blur(sum(b**2 for b in bands), 1.5)) + 0.5)
+
+
+def relink_scales(layers, amount, rng):
+    """Change how strongly detail at one size predicts detail at the next.
+
+    In photos, places with strong coarse detail also have strong fine detail.
+    Each layer is scaled up or down by the local strength of the next coarser
+    one, which tightens or loosens that link. The layer's total strength stays.
+    """
+    start = rng.integers(2)
+    for n in range(LAYERS - 1):
+        shape = layers[0][n].shape
+        energy = resize(local_energy([c[n + 1] for c in layers]), shape)
+        z = np.clip((energy - energy.mean()) / max(float(energy.std()), 1e-3), -2, 2)
+        gain = np.exp((amount if (n + start) % 2 else -amount) * z)
+        for c in layers:
+            before = float(np.sqrt((c[n] ** 2).mean()))
+            c[n] = c[n] * gain
+            c[n] *= before / max(float(np.sqrt((c[n] ** 2).mean())), 1e-6)
+
+
+# Share of the colour relinking per layer, fine to coarse, and for the base.
+# JPEG strips colour changes from the finest layer; coarse ones show as a tint.
+RELINK = (1, 2.5, 3, 0.7, 0.1, 0.03)
+
+
+def relink_channels(layers, amount, rng):
+    """Change the correlation between red, green and blue in every layer.
+
+    Each layer gets the 3x3 matrix that reaches the new correlations with the
+    smallest possible change to the pixels. Channel strengths stay the same.
+    """
+    def root(m, power):
+        value, vector = np.linalg.eigh(m)
+        return vector * np.maximum(value, 1e-6) ** power @ vector.T
+    start = rng.integers(2)
+    for n in range(LAYERS + 1):
+        flat = np.stack([c[n].ravel() for c in layers]).astype(np.float64)
+        mean = flat.mean(1, keepdims=True)
+        cov = np.cov(flat, bias=True)
+        spread = np.sqrt(np.diag(cov))
+        if spread.min() < 0.1:                       # flat or single-colour
+            continue
+        link = np.arctanh(np.clip(cov / np.outer(spread, spread), -0.9995, 0.9995))
+        shift = (1 if (n + start) % 2 else -1) * rng.uniform(0.6, 1.4, (3, 3)) * amount
+        link += (np.triu(shift, 1) + np.triu(shift, 1).T) * RELINK[n]
+        wanted = np.tanh(link)
+        np.fill_diagonal(wanted, 1)
+        wanted = root(wanted, 1)                     # nearest valid correlations
+        size = np.sqrt(np.diag(wanted))
+        wanted = wanted / np.outer(size, size) * np.outer(spread, spread)
+        half, back = root(cov, 0.5), root(cov, -0.5)
+        flat = back @ root(half @ wanted @ half, 0.5) @ back @ (flat - mean) + mean
+        for c, x in zip(layers, flat.astype(np.float32)):
+            c[n] = x.reshape(c[n].shape)
+
+
+# ---------------------------------------------------------------- sensor noise
+
 def grain_layer(shape, octave, rng):
     """Soft random grain of one octave with an RMS of 1."""
     small = [(n + 2**octave - 1) >> octave for n in shape]
@@ -354,24 +441,34 @@ def fine_detail(luma):
 
 
 def statistics(pixels):
-    """Channel covariance and grey-level co-occurrence."""
+    """Tone quantiles, links between scales and between channels, and grey-level
+    co-occurrence."""
     rgb = pixels.astype(np.float32)
     luma = rgb @ LUMA
-    covariance = np.cov(rgb.reshape(-1, 3).T.astype(np.float64), bias=True)
+    tones = np.quantile(luma, np.linspace(0.01, 0.99, 99))
+    bands = [split_layers(rgb[..., c])[:LAYERS] for c in range(3)]
+    energy = [local_energy([c[n] for c in bands]) for n in range(LAYERS)]
+    pairs = [(a, resize(b, a.shape)) for a, b in zip(energy, energy[1:])]
+    pairs += [(bands[a][n], bands[b][n]) for n in range(LAYERS) for a, b in ((0, 1), (0, 2), (1, 2))]
+    links = np.array([correlation(a, b) for a, b in pairs])
 
     level = (luma / 256 * 32).astype(int)            # grey-level co-occurrence
     pairs = [level[:, :-1] * 32 + level[:, 1:], (level[:-1] * 32 + level[1:])]
     glcm = sum(np.bincount(p.ravel(), minlength=1024) for p in pairs).astype(float)
 
-    return covariance, glcm / max(glcm.sum(), 1)
+    return tones, links[:LAYERS - 1], links[LAYERS - 1:], glcm / max(glcm.sum(), 1)
 
 
 def moved(before, after):
-    """How far each statistic moved, in percent."""
-    def relative(a, b):                              # None on flat images
-        size = np.linalg.norm(a)
-        return float(100 * np.linalg.norm(a - b) / size) if size > 0.5 else None
-    return [relative(before[0], after[0]), float(50 * np.abs(before[1] - after[1]).sum())]
+    """How far each statistic moved: levels, points, points, percent."""
+    (tones, *a), (tones_b, *b) = before, after
+    return [float(np.abs(tones - tones_b).mean()), float(100 * np.abs(a[0] - b[0]).mean()),
+            float(100 * np.abs(a[1] - b[1]).mean()), float(50 * np.abs(a[2] - b[2]).sum())]
+
+
+def correlation(a, b):
+    spread = float(a.std() * b.std())
+    return float(((a - a.mean()) * (b - b.mean())).mean()) / spread if spread > 1e-3 else 0
 
 
 def neighbours(pixels):
@@ -379,9 +476,6 @@ def neighbours(pixels):
     it, and the share of every pair of successive differences (-6..6)."""
     luma = pixels.astype(np.float32) @ LUMA
     fine = fine_detail(luma)
-    def correlation(a, b):
-        spread = float(a.std() * b.std())
-        return float(((a - a.mean()) * (b - b.mean())).mean()) / spread if spread > 1e-3 else 0
     lags = [correlation(fine[:, 1:], fine[:, :-1]), correlation(fine[1:], fine[:-1]),
             correlation(fine[1:, 1:], fine[:-1, :-1])] if min(luma.shape) > 1 else [0, 0, 0]
     pairs = np.zeros(169)
@@ -564,8 +658,8 @@ def read_source(path):
 
 
 # The steps of one channel, with their rough share of the running time.
-FIRST = (("warping", 5), ("jittering the middle layers", 22), ("finding edges", 22))
-SECOND = (("adding sensor noise", 14), ("matching kurtosis", 14), ("matching sharpness", 12))
+FIRST = (("warping", 5), ("jittering the middle layers", 22))
+SECOND = (("finding edges", 22), ("adding sensor noise", 14), ("matching kurtosis", 14), ("matching sharpness", 12))
 
 
 def filter_steps(path, args, cache=None):
@@ -579,13 +673,17 @@ def filter_steps(path, args, cache=None):
     seed = args.seed
     if seed is None:
         seed = int(np.random.SeedSequence().generate_state(1)[0])
-    base_key = (str(path), seed, args.warp, args.jitter, str(args.layers))
+    first_key = (str(path), seed, args.warp, args.jitter, str(args.layers))
+    base_key = (*first_key, args.tones, args.scales, args.channels)
     noise_key = (str(path), seed, args.size, str(args.layers))
     new_file = cache.get("path") != str(path)
     plan = [("Splitting the channels", 4)] * new_file
-    for c, channel in enumerate(CHANNELS):
-        known = cache.get(f"base {c}", (None,))[0] == base_key
-        plan += [(f"{channel}: {name}", share) for name, share in FIRST * (not known) + SECOND]
+    redo_first = cache.get("first", (None,))[0] != first_key
+    redo_base = cache.get("base", (None,))[0] != base_key
+    plan += [(f"{c}: {name}", share) for c in CHANNELS for name, share in FIRST] * (redo_base and redo_first)
+    plan += [("All channels: moving the tones", 8), ("All channels: relinking the scales", 30),
+             ("All channels: relinking the colours", 14)] * redo_base
+    plan += [(f"{c}: {name}", share) for c in CHANNELS for name, share in SECOND]
     plan += [("Merging and saving", 12), ("Measuring the result", 30)]
     names, shares = zip(*plan)
     starts = np.cumsum((0, *shares)) / sum(shares)
@@ -606,18 +704,43 @@ def filter_steps(path, args, cache=None):
     mesh = warp_mesh(source.size, args.warp, np.random.default_rng([seed, 8]))
     merged, maps = np.empty((*shape, 3), np.float32), []
 
+    if redo_base:
+        cache.pop("base", None)                      # frees memory
+        if redo_first:
+            cache.pop("first", None)
+            planes = []
+            for c, channel in enumerate(CHANNELS):
+                yield step(f"{channel}: warping")
+                plane = warp(split[c], mesh)
+                yield step(f"{channel}: jittering the middle layers")
+                planes.append(jitter_layers(plane, args, seed))
+            if planes[0].size <= KEEP:
+                cache["first"] = first_key, planes
+        else:
+            planes = cache["first"][1]
+        yield step("All channels: moving the tones")
+        if args.tones:
+            planes = tone_curve(planes, args.tones, np.random.default_rng([seed, 10]))
+        yield step("All channels: relinking the scales")
+        if args.scales or args.channels:
+            layers = [split_layers(p) for p in planes]
+            if args.scales:
+                relink_scales(layers, args.scales, np.random.default_rng([seed, 11]))
+            yield step("All channels: relinking the colours")
+            if args.channels:
+                relink_channels(layers, args.channels, np.random.default_rng([seed, 12]))
+            planes = [join_layers(x) for x in layers]
+            del layers
+        cache["base"] = base_key, [np.clip(p, 0, 255) for p in planes], []
+        del planes
+    _, bases, busies = cache["base"]
+
     for c, channel in enumerate(CHANNELS):
-        if cache.get(f"base {c}", (None,))[0] != base_key:
-            cache.pop(f"base {c}", None)             # frees memory
-            yield step(f"{channel}: warping")
-            base = warp(split[c], mesh)
-            yield step(f"{channel}: jittering the middle layers")
-            base = np.clip(jitter_layers(base, args, seed), 0, 255)
+        base = bases[c]
+        if len(busies) <= c:
             yield step(f"{channel}: finding edges")
-            busy = busyness(base / 255, edge_mask(base / 255, 1, args.edge_percent))
-            cache[f"base {c}"] = base_key, base, busy
-        _, base, busy = cache[f"base {c}"]
-        gain = strength_map(busy, args)
+            busies.append(busyness(base / 255, edge_mask(base / 255, 1, args.edge_percent)))
+        gain = strength_map(busies[c], args)
         maps.append(gain)
 
         yield step(f"{channel}: adding sensor noise")
@@ -677,8 +800,9 @@ def report(path, saved, stats, args):
             cells = ["   -" if v is None else f"{v:3.0f}%" for v in left]
             name = "base" if n == LAYERS else f"{2 << n}-{4 << n} px"
             print(f"  {name:>8} changed {levels:.2f} levels, still there: red {cells[0]}  green {cells[1]}  blue {cells[2]}")
-        names = ("channel covariance", "co-occurrence (GLCM)", "neighbour correlation", "pixel pairs")
-        for name, unit, (now, later) in zip(names, ("%", "%", " points", "%"), stats["structure"]):
+        names = ("tone distribution", "links between scales", "links between channels",
+                 "co-occurrence (GLCM)", "neighbour correlation", "pixel pairs")
+        for name, unit, (now, later) in zip(names, (" levels", " points", " points", "%", " points", "%"), stats["structure"]):
             if now is not None and later is not None:
                 print(f"  {name} moved {now:.1f}{unit}, after the re-save {later:.1f}{unit}")
         sizes = [f"{v:.0f}" for v in stats["profile"] if v]
@@ -719,6 +843,12 @@ def main():
                    help="average movement in pixels of the smooth warp (default 0.4)")
     p.add_argument("--jitter", type=float, default=0.25,
                    help="random change of the singular values in the middle layers, 0-1 (default 0.25)")
+    p.add_argument("--tones", type=float, default=2,
+                   help="change of the global tone distribution in levels (default 2)")
+    p.add_argument("--scales", type=float, default=0.15,
+                   help="change of the link between neighbouring detail sizes, 0-1 (default 0.15)")
+    p.add_argument("--channels", type=float, default=0.2,
+                   help="change of the link between red, green and blue, 0-1 (default 0.2)")
     p.add_argument("--prnu", type=float, default=1,
                    help="sensor noise per colour channel, in percent of the brightness (default 1)")
     p.add_argument("--size", type=float, default=-0.5,
@@ -743,7 +873,7 @@ def main():
                    help="also write the strength map as <name>_MASK.png")
     p.add_argument("--verbose", action="store_true", help="also print every measurement")
     args = p.parse_args()
-    limits = {"warp": (0, 3), "jitter": (0, 1), "prnu": (0, 20), "size": (-1, 1), "edge": (0, 10),
+    limits = {"warp": (0, 3), "jitter": (0, 1), "tones": (0, 10), "scales": (0, 1), "channels": (0, 1), "prnu": (0, 20), "size": (-1, 1), "edge": (0, 10),
               "smooth": (0, 10), "edge_percent": (0, 100), "sharpness": (0.5, 2),
               "quality": (1, 100), "test_quality": (1, 100)}
     for name, (low, high) in limits.items():

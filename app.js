@@ -7,35 +7,107 @@ const MAX_VIEW = 12e6;            // pixels kept for display; the saved file is 
 
 // ------------------------------------------------------------- settings
 
-const times = (v) => (v ? `${v}×` : "Off");
-const percent = (v) => (v ? `${v}%` : "Off");
-const FORMAT = {
-  warp: (v) => (v ? `${v} px` : "Off"), jitter: percent, prnu: percent,
-  size: (v) => (v ? `${v > 0 ? "Coarse" : "Fine"} ${Math.abs(v)}` : "Even"), edge: times, smooth: times,
-  sharpness: (v) => `${v}%`, quality: String, test_quality: String,
+// Every setting and the unit after its number box. Defaults are the values in the page.
+const UNITS = {
+  tones: "levels", scales: "%", channels: "%", warp: "px", jitter: "%",
+  prnu: "%", size: "", edge: "×", smooth: "×", sharpness: "%", quality: "", test_quality: "",
 };
-const PERCENT = new Set(["jitter", "sharpness"]);
+const PERCENT = new Set(["scales", "channels", "jitter", "sharpness"]);
 const layerIds = Array.from({ length: LAYERS - 1 }, (_, i) => `layer${i}`);
+const settings = [...Object.keys(UNITS), ...layerIds];
+let timer;
+
+const isDefault = (el) => +el.value === +el.defaultValue;
 
 function paintSlider(el) {
-  el.style.setProperty("--p", `${(100 * (el.value - el.min)) / (el.max - el.min)}%`);
+  const at = (v) => (100 * (v - el.min)) / (el.max - el.min);
+  el.style.setProperty("--p", `${at(el.value)}%`);
+  el.style.setProperty("--d", at(el.defaultValue) / 100);
 }
 
+// Show every value; leave the box alone that is being typed in.
 function labels() {
-  for (const id in FORMAT) $(`${id}-out`).value = FORMAT[id](+$(id).value);
-  for (const id of layerIds) $(`${id}-out`).value = (+$(id).value).toFixed(1);
-  document.querySelectorAll("input[type=range]").forEach(paintSlider);
+  for (const id of settings) {
+    const el = $(id), box = $(`${id}-box`);
+    if (document.activeElement !== box) box.value = el.value;
+    $(`${id}-reset`).disabled = isDefault(el);
+    paintSlider(el);
+  }
+  for (const [button, ids] of panelResets) button.disabled = ids.every((id) => isDefault($(id)));
+  $("reset").disabled = settings.every((id) => isDefault($(id)));
+  paintSlider($("gain"));
+}
+
+function changed() {
+  labels();
+  clearTimeout(timer);
+  timer = setTimeout(run, 200);
+}
+
+function reset(ids) {
+  for (const id of ids) {
+    $(id).value = $(id).defaultValue;
+    $(`${id}-box`).value = $(id).defaultValue;
+  }
+  changed();
+}
+
+function resetButton(text, name, ids) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "reset";
+  button.textContent = text;
+  button.title = name;
+  button.setAttribute("aria-label", name);
+  button.addEventListener("click", () => reset(ids));
+  return button;
+}
+
+// Add a number box and a reset button to every slider, and a reset to every panel.
+const panelResets = new Map();
+for (const id of settings) {
+  const el = $(id), name = el.getAttribute("aria-label") || el.labels[0].textContent;
+  const box = document.createElement("input");
+  box.type = "number";
+  box.id = `${id}-box`;
+  for (const key of ["min", "max", "step", "defaultValue"]) box[key] = el[key];
+  box.setAttribute("aria-label", `${name}, value`);
+  box.title = `Default ${el.defaultValue}, range ${el.min} to ${el.max}`;
+  const value = document.createElement("span");
+  value.className = "value";
+  const button = resetButton("↺", `Reset ${name} to ${el.defaultValue}`, [id]);
+  button.id = `${id}-reset`;
+  value.append(box, UNITS[id] || "", button);
+  if (id in UNITS) el.before(value);
+  else el.parentElement.nextElementSibling.append(value);
+
+  el.addEventListener("input", changed);
+  el.addEventListener("dblclick", () => reset([id]));
+  box.addEventListener("input", () => {
+    if (box.value === "") return;
+    el.value = box.value;                 // the slider keeps it in range and on a step
+    changed();
+  });
+  box.addEventListener("change", () => { box.value = el.value; });
+  box.addEventListener("blur", () => { box.value = el.value; });
+}
+for (const panel of document.querySelectorAll(".panel")) {
+  const ids = settings.filter((id) => panel.contains($(id))), title = panel.querySelector("h2");
+  if (!ids.length) continue;
+  const button = resetButton("Reset", `Reset ${title.textContent}`, ids);
+  title.append(button);
+  panelResets.set(button, ids);
 }
 
 // -------------------------------------------------------------- worker
 
-const worker = new Worker("worker.js?v=20", { type: "module" });
+const worker = new Worker("worker.js?v=21", { type: "module" });
 let engine = null;                // how far loading the engine has come
 let image = null;                 // { name, bytes, seed, decoded }
 let last = null;                  // previous scores, to show what a slider did
 let sourceBlob = null, saveUrl = null;
 let ready = false, dead = false, busy = false;
-let jobId = 0, loadId = 0, timer, started = 0;
+let jobId = 0, loadId = 0, started = 0;
 
 function say(text, kind = "") {
   $("status").textContent = text;
@@ -90,7 +162,7 @@ function run() {
     progress(0, "Starting");
   } else if (engine) progress(engine.done, engine.step, true);
   const options = { seed: image.seed, layers: layerIds.map((id) => +$(id).value) };
-  for (const id in FORMAT) options[id] = $(id).value / (PERCENT.has(id) ? 100 : 1);
+  for (const id in UNITS) options[id] = $(id).value / (PERCENT.has(id) ? 100 : 1);
   worker.postMessage({ id: ++jobId, name: image.name, bytes: image.bytes, wantSource: !image.loaded, options });
 }
 
@@ -208,12 +280,12 @@ function showResults(m) {
     cell(`change${i}`, levels, (v) => v.toFixed(2), (v) => v * 12);
     ["red", "green", "blue"].forEach((name, c) => cell(name + i, left[c], (v) => `${Math.round(v)}%`, (v) => v));
   }
-  fillTable("structure", ["Channel covariance", "Co-occurrence", "Neighbour pixels", "Pixel pairs"], m.structure,
-    (v, i) => v.toFixed(1) + (i === 2 ? " pt" : "%"));
+  fillTable("structure", ["Global tones", "Across scales", "Between channels", "Co-occurrence", "Neighbour pixels", "Pixel pairs"],
+    m.structure, (v, i) => v.toFixed(1) + [" lv", " pt", " pt", "%", " pt", "%"][i]);
   fillTable("forensics", ["ELA at 95", "ELA at 90", "Kurtosis 2–4 px", "Kurtosis 4–8 px", "Kurtosis 8–16 px"],
     [...m.ela, ...m.kurtosis], (v, i) => v.toFixed(i < 2 ? 2 : 1));
   const seconds = ((performance.now() - started) / 1000).toFixed(1);
-  say(none ? "Nothing changed. Raise Warp, Mid-band jitter or Sensor noise."
+  say(none ? "Nothing changed. Raise any slider above 0 in the first three panels."
     : `Done in ${seconds} s`);
 }
 
@@ -591,21 +663,7 @@ async function load(file) {
 
 // ------------------------------------------------------------ controls
 
-const settings = [...Object.keys(FORMAT), ...layerIds];
-for (const id of settings) {
-  $(id).addEventListener("input", () => {
-    labels();
-    clearTimeout(timer);
-    timer = setTimeout(run, 200);
-  });
-}
-$("reset").addEventListener("click", () => {
-  for (const id of settings) {
-    $(id).value = $(id).defaultValue;
-  }
-  labels();
-  run();
-});
+$("reset").addEventListener("click", () => reset(settings));
 for (const radio of document.getElementsByName("channel")) {
   radio.addEventListener("change", () => {
     channel = +radio.value;
