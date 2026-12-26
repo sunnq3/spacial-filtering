@@ -1,0 +1,514 @@
+const $ = (id) => document.getElementById(id);
+const MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
+  bmp: "image/bmp", avif: "image/avif", ico: "image/x-icon" };
+const RAW = /\.(arw|cr2|cr3|dng|nef|nrw|orf|pef|raf|raw|rw2|srw)$/i;
+const LAYERS = 6;                 // five detail layers and the base
+const MAX_VIEW = 12e6;            // pixels kept for display; the saved file is always full size
+
+// ------------------------------------------------------------- settings
+
+const times = (v) => (v ? `${v}×` : "Off");
+const percent = (v) => (v ? `${v}%` : "Off");
+const FORMAT = {
+  strength: times, colour: times, smooth: times, edge: times, test_quality: String,
+  balance: (v) => (v ? `${v > 0 ? "Coarse" : "Fine"} ${Math.abs(v)}` : "Even"),
+  rotate: (v) => (v ? `${v}°` : "Off"), remap: percent, shift: (v) => (v ? `${v} px` : "Off"), swap: percent,
+  resample: (v) => (v === 100 ? "Off" : `${v}%`), camera: percent, ccm_strength: percent,
+  edge_percent: (v) => `${v}%`, sigma: (v) => v.toFixed(1),
+};
+const PERCENT = new Set(["remap", "swap", "resample", "camera", "ccm_strength"]);
+const layerIds = Array.from({ length: LAYERS }, (_, i) => `layer${i}`);
+
+function paintSlider(el) {
+  el.style.setProperty("--p", `${(100 * (el.value - el.min)) / (el.max - el.min)}%`);
+}
+
+function labels() {
+  for (const id in FORMAT) $(`${id}-out`).value = FORMAT[id](+$(id).value);
+  for (const id of layerIds) $(`${id}-out`).value = (+$(id).value).toFixed(1);
+  $("ccm_strength").disabled = $("demosaic").disabled = $("camera").value === "0";
+  document.querySelectorAll("input[type=range]").forEach(paintSlider);
+}
+
+// -------------------------------------------------------------- worker
+
+const worker = new Worker("worker.js?v=7", { type: "module" });
+let image = null;                 // { name, bytes, seed, decoded }
+let last = null;                  // previous scores, to show what a slider did
+let sourceBlob = null, saveUrl = null;
+let ready = false, dead = false, busy = false, queued = false;
+let jobId = 0, loadId = 0, timer, started = 0;
+
+function say(text, kind = "") {
+  $("status").textContent = text;
+  $("status").className = kind;
+}
+
+function disableSave() {
+  $("save").removeAttribute("href");
+}
+
+// One job runs at a time; changes made meanwhile collapse into one rerun.
+function run() {
+  if (!image || dead) return;
+  disableSave();
+  if (busy) { queued = true; return; }
+  busy = true;
+  started = performance.now();
+  say(ready ? "Filtering…" : "Loading the image engine…", "busy");
+  const options = { seed: image.seed, demosaic: $("demosaic").value, layers: layerIds.map((id) => +$(id).value) };
+  for (const id in FORMAT) options[id] = $(id).value / (PERCENT.has(id) ? 100 : 1);
+  worker.postMessage({ id: ++jobId, name: image.name, bytes: image.bytes, wantSource: !image.loaded, options });
+}
+
+worker.onmessage = async ({ data: m }) => {
+  if (m.type === "ready") {
+    ready = true;
+    say(busy ? "Filtering…" : "Ready", busy ? "busy" : "");
+    return;
+  }
+  if (m.type === "fatal") {
+    dead = true;
+    say(`The image engine didn't load (${m.message}). Check your connection and reload the page.`, "bad");
+    return;
+  }
+  busy = false;
+  if (queued) { queued = false; run(); return; }
+  if (m.type === "error") { retryDecoded(m.message); return; }
+
+  const current = image;
+  if (m.source) sourceBlob = new Blob([m.source], { type: "image/png" });
+  const file = new Blob([m.output], { type: "image/jpeg" });
+  if (saveUrl) URL.revokeObjectURL(saveUrl);
+  saveUrl = URL.createObjectURL(file);
+  try {
+    if (!current.loaded) views.source = await pixels(sourceBlob);
+    const size = [views.source.width, views.source.height];
+    [views.output, views.map] = await Promise.all([
+      pixels(file, size), pixels(new Blob([m.map], { type: "image/jpeg" }), size)]);
+  } catch {
+    say("The result was made but can't be shown. You can still save it.", "bad");
+  }
+  if (image !== current) return;
+  if (!current.loaded) { current.loaded = true; fit(); }
+  $("save").href = saveUrl;
+  $("save").download = m.name;
+  $("save").title = m.name;
+  paintThird();
+  paintHistogram();
+  draw();
+  showResults(m);
+};
+worker.onerror = () => {
+  dead = true;
+  say("The image engine didn't load. Check your connection and reload the page.", "bad");
+};
+
+// ------------------------------------------------------------- results
+
+function delta(id, now, before) {
+  const d = Math.round(now) - Math.round(before ?? now);
+  $(id).textContent = before === undefined ? "" : d ? `${d > 0 ? "Up" : "Down"} ${Math.abs(d)} from last setting` : "Same as last setting";
+}
+
+function cell(id, value, text, width) {
+  $(id).textContent = value === undefined || value === null ? "–" : text(value);
+  $(id).style.setProperty("--v", `${Math.min(100, width(value || 0))}%`);
+}
+
+function clearResults() {
+  last = null;
+  for (const id of ["survival", "similarity", "mean-a", "std-a", "mean-b", "std-b"]) $(id).textContent = "–";
+  $("survival-delta").textContent = $("similarity-delta").textContent = "";
+  for (let i = 0; i < LAYERS; i++) {
+    for (const id of ["change", "luma", "colour"]) cell(id + i, null, String, () => 0);
+  }
+  $("structure").replaceChildren();
+  $("hist").width = 0;
+}
+
+function showResults(m) {
+  const none = m.survival === undefined || m.survival === null;
+  $("survive-label").textContent = `Survives JPEG ${m.quality}`;
+  $("survival").textContent = none ? "None" : `${Math.round(m.survival)}%`;
+  $("similarity").textContent = `${Math.round(m.similarity)}%`;
+  delta("survival-delta", m.survival ?? 0, last?.survival);
+  delta("similarity-delta", m.similarity, last?.similarity);
+  last = { survival: m.survival ?? 0, similarity: m.similarity };
+
+  for (let i = 0; i < LAYERS; i++) {
+    const [luma, colour] = m.layers?.[i] || [];
+    cell(`change${i}`, m.layerChange[i], (v) => v.toFixed(2), (v) => v * 20);
+    cell(`luma${i}`, luma, (v) => `${Math.round(v)}%`, (v) => v);
+    cell(`colour${i}`, colour, (v) => `${Math.round(v)}%`, (v) => v);
+  }
+  const names = ["Channel covariance", "Co-occurrence", "Gradient covariance", "Local tones"];
+  $("structure").replaceChildren(...m.structure.map((row, i) => {
+    const tr = document.createElement("tr");
+    const th = document.createElement("th");
+    th.scope = "row";
+    th.textContent = names[i];
+    tr.append(th, ...row.map((v) => {
+      const td = document.createElement("td");
+      td.textContent = v === undefined || v === null ? "–" : i === 3 ? `${v.toFixed(1)} lv` : `${v.toFixed(1)}%`;
+      return td;
+    }));
+    return tr;
+  }));
+  const seconds = ((performance.now() - started) / 1000).toFixed(1);
+  say(none ? "No grain applied. Raise Strength, Edges or Smooth areas. Pure black and white are left alone."
+    : `Done in ${seconds} s`);
+}
+
+// -------------------------------------------------------------- images
+
+const views = { source: null, output: null, map: null, third: null };
+const canvases = { source: $("c-source"), output: $("c-output"), third: $("c-third") };
+let view = { scale: 1, x: 0, y: 0, fitted: true };   // x, y: image point at the window centre
+
+async function decode(blob) {
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    return img;
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
+// Decode to a canvas that is small enough to read back; keeps its pixels.
+async function pixels(blob, size) {
+  const img = await decode(blob);
+  const full = [img.naturalWidth, img.naturalHeight];
+  const shrink = Math.min(1, Math.sqrt(MAX_VIEW / (full[0] * full[1])));
+  const [w, h] = size || full.map((n) => Math.max(1, Math.round(n * shrink)));
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const g = canvas.getContext("2d", { willReadFrequently: true });
+  g.fillStyle = "#fff";
+  g.fillRect(0, 0, w, h);
+  g.drawImage(img, 0, 0, w, h);
+  canvas.data = g.getImageData(0, 0, w, h).data;
+  canvas.full = full;
+  return canvas;
+}
+
+const LUTS = {
+  violet: [[0, 14, 12, 20], [0.3, 70, 40, 150], [0.65, 178, 120, 255], [1, 255, 245, 255]],
+  fire: [[0, 0, 0, 0], [0.25, 90, 0, 150], [0.5, 220, 40, 40], [0.75, 255, 170, 0], [1, 255, 255, 230]],
+};
+function lut(stops) {
+  const table = new Uint8Array(768);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255;
+    const n = Math.max(1, stops.findIndex((s) => s[0] >= t));
+    const [a, b] = [stops[n - 1], stops[n]];
+    for (let c = 0; c < 3; c++) table[i * 3 + c] = a[c + 1] + ((b[c + 1] - a[c + 1]) * (t - a[0])) / (b[0] - a[0]);
+  }
+  return table;
+}
+
+function paintThird() {
+  const isMap = $("third").value === "map";
+  $("gain-label").hidden = $("lut").hidden = isMap;
+  canvases.third.setAttribute("aria-label", isMap ? "Strength map" : "Difference between original and filtered");
+  if (!views.output) return;
+  if (isMap) { views.third = views.map; return; }
+  const { width, height, data: a } = views.source, b = views.output.data;
+  const gain = +$("gain").value, kind = $("lut").value;
+  const table = kind === "signed" ? null : lut(LUTS[kind]);
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const g = canvas.getContext("2d");
+  const out = g.createImageData(width, height), d = out.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const red = b[i] - a[i], green = b[i + 1] - a[i + 1], blue = b[i + 2] - a[i + 2];
+    if (table) {
+      const size = Math.max(Math.abs(red), Math.abs(green), Math.abs(blue)) * gain;
+      const k = (size > 255 ? 255 : size) * 3;
+      d[i] = table[k]; d[i + 1] = table[k + 1]; d[i + 2] = table[k + 2];
+    } else {
+      d[i] = 128 + red * gain; d[i + 1] = 128 + green * gain; d[i + 2] = 128 + blue * gain;
+    }
+    d[i + 3] = 255;
+  }
+  g.putImageData(out, 0, 0);
+  views.third = canvas;
+}
+
+function histogram(data) {
+  const bins = new Float64Array(256);
+  let sum = 0, squares = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    const y = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    bins[y | 0]++;
+    sum += y;
+    squares += y * y;
+  }
+  const n = data.length / 4, mean = sum / n;
+  return { bins, mean, std: Math.sqrt(Math.max(0, squares / n - mean * mean)) };
+}
+
+function paintHistogram() {
+  if (!views.output) return;
+  const a = histogram(views.source.data), b = histogram(views.output.data);
+  const canvas = $("hist"), dpr = devicePixelRatio;
+  const w = (canvas.width = canvas.clientWidth * dpr), h = (canvas.height = canvas.clientHeight * dpr);
+  const g = canvas.getContext("2d");
+  // Scale to a high percentile, so one spike doesn't flatten the rest.
+  const top = [...a.bins, ...b.bins].sort((x, y) => y - x)[6] || 1;
+  const y = (v) => h - Math.min(1, v / top) * (h - 2);
+  g.fillStyle = "#6f6885";
+  a.bins.forEach((v, i) => g.fillRect((i * w) / 256, y(v), w / 256 + 0.5, h));
+  g.strokeStyle = "#a78bfa";
+  g.lineWidth = 1.5 * dpr;
+  g.beginPath();
+  b.bins.forEach((v, i) => g.lineTo(((i + 0.5) * w) / 256, y(v)));
+  g.stroke();
+  for (const [k, s] of [["a", a], ["b", b]]) {
+    $(`mean-${k}`).textContent = s.mean.toFixed(1);
+    $(`std-${k}`).textContent = s.std.toFixed(1);
+  }
+}
+
+// -------------------------------------------- linked windows: zoom and pan
+
+let probe = null;                 // image point under the pointer
+let frame = 0;
+function draw() {
+  cancelAnimationFrame(frame);
+  frame = requestAnimationFrame(() => {
+    for (const key in canvases) {
+      const canvas = canvases[key], picture = views[key], dpr = devicePixelRatio;
+      canvas.width = Math.round(canvas.clientWidth * dpr);
+      canvas.height = Math.round(canvas.clientHeight * dpr);
+      if (!picture) continue;
+      const g = canvas.getContext("2d"), s = view.scale * dpr;
+      const left = canvas.width / 2 - view.x * s, top = canvas.height / 2 - view.y * s;
+      g.imageSmoothingEnabled = view.scale < 2;
+      g.imageSmoothingQuality = "high";
+      g.drawImage(picture, left, top, picture.width * s, picture.height * s);
+      if (probe) {
+        const px = left + (probe.x + 0.5) * s, py = top + (probe.y + 0.5) * s, arm = 7 * dpr;
+        g.strokeStyle = "#d9c8ff";
+        g.lineWidth = dpr;
+        g.beginPath();
+        g.moveTo(px - arm, py); g.lineTo(px + arm, py);
+        g.moveTo(px, py - arm); g.lineTo(px, py + arm);
+        g.stroke();
+      }
+    }
+    $("zoom").value = views.source ? `${Math.round((100 * view.scale * views.source.width) / views.source.full[0])}%` : "–";
+  });
+}
+
+function fit() {
+  if (!views.source) return;
+  const { width, height } = views.source, c = canvases.source;
+  view = { scale: Math.min(c.clientWidth / width, c.clientHeight / height), x: width / 2, y: height / 2, fitted: true };
+  draw();
+}
+
+function clampView() {
+  view.x = Math.min(views.source.width, Math.max(0, view.x));
+  view.y = Math.min(views.source.height, Math.max(0, view.y));
+}
+
+// Zoom while keeping the point at (ox, oy) from the window centre in place.
+function zoomTo(scale, ox = 0, oy = 0) {
+  if (!views.source) return;
+  scale = Math.min(40, Math.max(0.02, scale));
+  view.x += ox / view.scale - ox / scale;
+  view.y += oy / view.scale - oy / scale;
+  view.scale = scale;
+  view.fitted = false;
+  clampView();
+  draw();
+}
+const actual = () => views.source && zoomTo(views.source.full[0] / views.source.width);
+
+function offset(canvas, e) {
+  const box = canvas.getBoundingClientRect();
+  return [e.clientX - box.left - box.width / 2, e.clientY - box.top - box.height / 2];
+}
+
+function showProbe(canvas, e) {
+  const [ox, oy] = offset(canvas, e), { source, output } = views;
+  const x = Math.floor(view.x + ox / view.scale), y = Math.floor(view.y + oy / view.scale);
+  const inside = source && output && x >= 0 && y >= 0 && x < source.width && y < source.height;
+  probe = inside ? { x, y } : null;
+  if (!inside) { $("probe").textContent = ""; return; }
+  const i = (y * source.width + x) * 4;
+  const a = [...source.data.slice(i, i + 3)], b = [...output.data.slice(i, i + 3)];
+  const change = b.map((v, c) => (v - a[c] > 0 ? "+" : "") + (v - a[c]));
+  const k = source.full[0] / source.width;
+  $("probe").textContent = `x ${Math.floor(x * k)}  y ${Math.floor(y * k)}  RGB ${a.join(",")} → ${b.join(",")}  (${change.join(", ")})`;
+}
+
+const pointers = new Map();
+for (const canvas of Object.values(canvases)) {
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    zoomTo(view.scale * Math.exp(-e.deltaY * (e.deltaMode ? 0.05 : 0.0015)), ...offset(canvas, e));
+  }, { passive: false });
+  canvas.addEventListener("pointerdown", (e) => {
+    canvas.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, [e.clientX, e.clientY]);
+    canvas.classList.add("drag");
+    showProbe(canvas, e);
+    draw();
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!views.source) return;
+    const before = pointers.get(e.pointerId);
+    if (before) {
+      const other = [...pointers].find(([id]) => id !== e.pointerId)?.[1];
+      if (other) {
+        const reach = (p) => Math.hypot(p[0] - other[0], p[1] - other[1]) || 1;
+        zoomTo((view.scale * reach([e.clientX, e.clientY])) / reach(before), ...offset(canvas, e));
+      } else {
+        view.x -= (e.clientX - before[0]) / view.scale;
+        view.y -= (e.clientY - before[1]) / view.scale;
+        view.fitted = false;
+        clampView();
+      }
+      pointers.set(e.pointerId, [e.clientX, e.clientY]);
+    }
+    showProbe(canvas, e);
+    draw();
+  });
+  const release = (e) => { pointers.delete(e.pointerId); canvas.classList.remove("drag"); };
+  canvas.addEventListener("pointerup", release);
+  canvas.addEventListener("pointercancel", release);
+  canvas.addEventListener("pointerleave", () => { probe = null; $("probe").textContent = ""; draw(); });
+  canvas.addEventListener("keydown", (e) => {
+    const step = 40 / view.scale;
+    const move = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
+    if (!views.source) return;
+    if (move) { view.x += move[0]; view.y += move[1]; view.fitted = false; clampView(); draw(); }
+    else if (e.key === "+" || e.key === "=") zoomTo(view.scale * 1.25);
+    else if (e.key === "-") zoomTo(view.scale / 1.25);
+    else if (e.key === "0") fit();
+    else return;
+    e.preventDefault();
+  });
+}
+$("zoom-in").addEventListener("click", () => zoomTo(view.scale * 1.5));
+$("zoom-out").addEventListener("click", () => zoomTo(view.scale / 1.5));
+$("fit").addEventListener("click", fit);
+$("actual").addEventListener("click", actual);
+new ResizeObserver(() => { view.fitted ? fit() : draw(); paintHistogram(); }).observe($("windows"));
+
+// ------------------------------------------------------------- loading
+
+// Pyodide's Pillow lacks some decoders (AVIF, for one). If the browser can
+// read the file, hand Python a PNG of it instead.
+async function retryDecoded(message) {
+  const failed = image;
+  if (!failed.decoded) {
+    say("Decoding with the browser…", "busy");
+    try {
+      const png = await rasterise(new File([failed.bytes], failed.name));
+      const bytes = await png.arrayBuffer();
+      if (image !== failed) return;
+      image = { ...failed, name: png.name, bytes, decoded: true };
+      sourceBlob = png;
+      run();
+      return;
+    } catch {
+      if (image !== failed) return;
+    }
+  }
+  say(`Couldn't process ${failed.name}: ${message}. If it's a valid image, try edge_noise.py on it.`, "bad");
+}
+
+// Draw a file with the browser and return it as a PNG.
+async function rasterise(file) {
+  const img = await decode(new Blob([file], /\.svg$/i.test(file.name) ? { type: "image/svg+xml" } : {}));
+  const canvas = document.createElement("canvas");
+  canvas.width = img.naturalWidth || 1024;
+  canvas.height = img.naturalHeight || 1024;
+  canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+  const blob = await new Promise((done) => canvas.toBlob(done, "image/png"));
+  return new File([blob], file.name.replace(/(\.[^.]*)?$/, ".png"), { type: "image/png" });
+}
+
+async function load(file) {
+  if (!file) return;
+  if (RAW.test(file.name)) {
+    say("Camera RAW doesn't work in the browser. Use edge_noise.py for this file, or export it as TIFF.", "bad");
+    return;
+  }
+  const id = ++loadId;
+  disableSave();
+  say("Reading the image…", "busy");
+  let bytes;
+  try {
+    if (/\.svg$/i.test(file.name)) file = await rasterise(file);
+    bytes = await file.arrayBuffer();
+  } catch {
+    say(`Couldn't read ${file.name}.`, "bad");
+    return;
+  }
+  if (id !== loadId) return;
+  const type = MIME[file.name.split(".").pop().toLowerCase()];
+  image = { name: file.name, bytes, seed: Math.floor(Math.random() * 2 ** 31) };
+  sourceBlob = type ? new Blob([bytes], { type }) : null;
+  clearResults();
+  for (const key in views) views[key] = null;
+  draw();
+  $("info").textContent = file.name;
+  $("drop").hidden = true;
+  run();
+  // Show the original straight away when the browser can read it.
+  if (sourceBlob) {
+    const current = image;
+    try {
+      const picture = await pixels(sourceBlob);
+      if (image === current && !views.source) { views.source = picture; fit(); }
+    } catch { /* the worker reports unreadable files */ }
+  }
+}
+
+// ------------------------------------------------------------ controls
+
+const settings = [...Object.keys(FORMAT), "demosaic", ...layerIds];
+for (const id of settings) {
+  $(id).addEventListener("input", () => {
+    labels();
+    clearTimeout(timer);
+    timer = setTimeout(run, 200);
+  });
+}
+$("reset").addEventListener("click", () => {
+  for (const id of settings) {
+    if ($(id).type === "range") $(id).value = $(id).defaultValue;
+    else $(id).selectedIndex = 0;
+  }
+  labels();
+  run();
+});
+for (const id of ["third", "lut", "gain"]) {
+  $(id).addEventListener("input", () => {
+    $("gain-out").value = $("gain").value;
+    paintSlider($("gain"));
+    paintThird();
+    draw();
+  });
+}
+labels();
+
+$("pick").addEventListener("click", () => $("file").click());
+$("file").addEventListener("change", (e) => { load(e.target.files[0]); e.target.value = ""; });
+addEventListener("paste", (e) => load(e.clipboardData.files[0]));
+addEventListener("dragover", (e) => { e.preventDefault(); document.body.classList.add("over"); });
+addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.body.classList.remove("over"); });
+addEventListener("drop", (e) => {
+  e.preventDefault();
+  document.body.classList.remove("over");
+  load(e.dataTransfer.files[0]);
+});

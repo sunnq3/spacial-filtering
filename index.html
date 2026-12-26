@@ -5,438 +5,151 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Edge Noise</title>
 <meta name="description" content="Hide tiny changes in every frequency layer of an image, in your browser.">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='none' stroke='%23c2410c' stroke-width='3' stroke-dasharray='2 1'/></svg>">
-<style>
-  :root {
-    color-scheme: light dark;
-    --bg: light-dark(#f1f1f0, #1b1b1b);
-    --panel: light-dark(#fff, #262626);
-    --stage: light-dark(#dcdcda, #111);
-    --text: light-dark(#1c1c1c, #ececec);
-    --muted: light-dark(#5c5c5c, #a6a6a6);
-    --line: light-dark(#cfcfcc, #3d3d3d);
-    --accent: light-dark(#b93a0a, #ff8a57);
-    --on-accent: light-dark(#fff, #1b1b1b);
-  }
-  * { box-sizing: border-box; }
-  [hidden] { display: none !important; }
-  body { margin: 0; min-height: 100dvh; display: grid; grid-template-columns: minmax(0, 1fr) 340px;
-         background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, sans-serif; }
-  main { display: grid; grid-template-rows: minmax(0, 1fr) auto; height: 100dvh; background: var(--stage); }
-  #stage { display: grid; place-items: center; min-height: 0; padding: 20px; position: relative; }
-  #stage.over { outline: 3px solid var(--accent); outline-offset: -8px; }
-  #view { max-width: 100%; max-height: 100%; min-height: 0; object-fit: contain; cursor: zoom-in; }
-  #stage.full { place-items: safe center; overflow: auto; }
-  #stage.full #view { max-width: none; max-height: none; cursor: zoom-out; }
-  #drop { text-align: center; cursor: pointer; padding: 48px 32px; border: 2px dashed var(--muted); border-radius: 8px; max-width: 420px; }
-  #drop strong { display: block; font-size: 20px; margin-bottom: 6px; }
-  #drop span { color: var(--muted); }
-  #views { display: flex; justify-content: center; gap: 4px; padding: 0 20px 20px; border: 0; margin: 0; }
-  #views label { cursor: pointer; text-align: center; padding: 8px 12px; border-radius: 6px; }
-  #views input { position: absolute; opacity: 0; pointer-events: none; }
-  #views label:has(:checked) { background: var(--panel); font-weight: 600; }
-  aside > * { flex-shrink: 0; }
-  aside { background: var(--panel); padding: 24px; display: flex; flex-direction: column; gap: 20px; height: 100dvh; overflow-y: auto; }
-  h1 { font-size: 22px; margin: 0 0 4px; }
-  p { margin: 0; color: var(--muted); }
-  .row { display: flex; justify-content: space-between; }
-  output { font-variant-numeric: tabular-nums; color: var(--muted); }
-  input[type=range] { width: 100%; accent-color: var(--accent); margin: 8px 0 0; height: 24px; }
-  select, button, .button { font: inherit; width: 100%; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--line);
-    background: var(--panel); color: var(--text); text-align: center; text-decoration: none; cursor: pointer; }
-  select { margin-top: 6px; text-align: left; }
-  #save { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; overflow-wrap: anywhere; }
-  #save:not([href]) { opacity: .45; pointer-events: none; }
-  small { display: block; color: var(--muted); font-size: 13px; line-height: 1.35; }
-  #results { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; border-block: 1px solid var(--line); padding: 16px 0; }
-  .score span { display: block; font-size: 13px; }
-  .score b { font-size: 32px; line-height: 1.15; font-variant-numeric: tabular-nums; }
-  .score small { min-height: 1.35em; }
-  table { grid-column: 1 / -1; width: 100%; border-collapse: separate; border-spacing: 0 3px; font-size: 13px; }
-  caption { text-align: left; font-weight: 600; padding-bottom: 4px; }
-  thead th { text-align: left; font-weight: 400; color: var(--muted); }
-  tbody th { text-align: left; font-weight: 400; }
-  td { width: 35%; padding: 2px 6px; font-variant-numeric: tabular-nums; border-right: 3px solid var(--panel);
-       background: linear-gradient(color-mix(in srgb, var(--accent) 35%, transparent) 0 0) 0 0 / var(--v) 100% no-repeat var(--bg); }
-  #structure td { width: 27%; background: none; }
-  details > div { margin-top: 20px; }
-  summary { cursor: pointer; font-weight: 600; }
-  #status { overflow-wrap: anywhere; }
-  #status:empty { display: none; }
-  #status.bad { color: var(--accent); }
-  .actions { display: grid; gap: 8px; margin-top: auto; position: sticky; bottom: -24px; background: var(--panel); padding: 12px 0 24px; margin-bottom: -24px; }
-  :is(select, button, .button, input, #drop):focus-visible, #views label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
-  @media (max-width: 760px) {
-    body { grid-template-columns: minmax(0, 1fr); }
-    main { height: 58dvh; }
-    aside { height: auto; padding: 20px; }
-    #stage { padding: 12px; }
-    #views { padding: 0 12px 12px; }
-  }
-</style>
+<meta name="theme-color" content="#15121d">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M2 4h12M2 8h8M2 12h4' stroke='%23a78bfa' stroke-width='2.5'/></svg>">
+<link rel="stylesheet" href="style.css?v=7">
 </head>
 <body>
+<header id="bar">
+  <h1>Edge Noise</h1>
+  <button id="pick" type="button">Open image</button>
+  <a id="save" class="button primary">Save JPG</a>
+  <button id="reset" type="button">Reset settings</button>
+  <span class="gap"></span>
+  <div class="group" role="group" aria-label="Zoom">
+    <button id="zoom-out" type="button" aria-label="Zoom out">−</button>
+    <output id="zoom">–</output>
+    <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
+    <button id="fit" type="button">Fit</button>
+    <button id="actual" type="button">100%</button>
+  </div>
+  <input type="file" id="file" hidden>
+</header>
+
 <main>
-  <div id="stage">
-    <label id="drop" for="file"><strong>Choose an image</strong><span>or drop or paste one here</span></label>
-    <img id="view" alt="" hidden>
+  <div id="windows">
+    <figure class="win"><figcaption>Original</figcaption><canvas id="c-source" tabindex="0" aria-label="Original image"></canvas></figure>
+    <figure class="win"><figcaption>Filtered</figcaption><canvas id="c-output" tabindex="0" aria-label="Filtered image"></canvas></figure>
+    <figure class="win"><figcaption>
+        <select id="third" aria-label="Third window"><option value="diff">Difference</option><option value="map">Strength map</option></select>
+        <label id="gain-label">×<input type="range" id="gain" min="1" max="40" value="10" aria-label="Difference amplification"><output id="gain-out" for="gain">10</output></label>
+        <select id="lut" aria-label="Difference colours"><option value="violet">Violet</option><option value="fire">Fire</option><option value="signed">Signed RGB</option></select>
+      </figcaption><canvas id="c-third" tabindex="0" aria-label="Difference between original and filtered"></canvas></figure>
+    <label id="drop" for="file"><strong>Open an image</strong><span>Choose, drop or paste one. It stays on your device.</span></label>
   </div>
-  <fieldset id="views" hidden aria-label="View">
-    <label><input type="radio" name="view" value="source">Original</label>
-    <label><input type="radio" name="view" value="map">Strength map</label>
-    <label><input type="radio" name="view" value="change">Change ×8</label>
-    <label><input type="radio" name="view" value="output" checked>Filtered</label>
-  </fieldset>
+
+  <div id="lower">
+    <section class="panel" id="mixer">
+      <h2>Layers</h2>
+      <table>
+        <thead><tr><th scope="col">Detail</th><th scope="col" colspan="2">Strength</th><th scope="col">Changed</th><th scope="col">Luma left</th><th scope="col">Colour left</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">2–4 px</th><td><input type="range" id="layer0" min="0" max="3" step="0.1" value="1" aria-label="2–4 px layer strength"></td><td><output id="layer0-out" for="layer0"></output></td><td id="change0">–</td><td id="luma0">–</td><td id="colour0">–</td></tr>
+          <tr><th scope="row">4–8 px</th><td><input type="range" id="layer1" min="0" max="3" step="0.1" value="1" aria-label="4–8 px layer strength"></td><td><output id="layer1-out" for="layer1"></output></td><td id="change1">–</td><td id="luma1">–</td><td id="colour1">–</td></tr>
+          <tr><th scope="row">8–16 px</th><td><input type="range" id="layer2" min="0" max="3" step="0.1" value="1" aria-label="8–16 px layer strength"></td><td><output id="layer2-out" for="layer2"></output></td><td id="change2">–</td><td id="luma2">–</td><td id="colour2">–</td></tr>
+          <tr><th scope="row">16–32 px</th><td><input type="range" id="layer3" min="0" max="3" step="0.1" value="1" aria-label="16–32 px layer strength"></td><td><output id="layer3-out" for="layer3"></output></td><td id="change3">–</td><td id="luma3">–</td><td id="colour3">–</td></tr>
+          <tr><th scope="row">32–64 px</th><td><input type="range" id="layer4" min="0" max="3" step="0.1" value="1" aria-label="32–64 px layer strength"></td><td><output id="layer4-out" for="layer4"></output></td><td id="change4">–</td><td id="luma4">–</td><td id="colour4">–</td></tr>
+          <tr><th scope="row">Base</th><td><input type="range" id="layer5" min="0" max="3" step="0.1" value="1" aria-label="Base layer strength"></td><td><output id="layer5-out" for="layer5"></output></td><td id="change5">–</td><td id="luma5">–</td><td id="colour5">–</td></tr>
+        </tbody>
+      </table>
+      <small>Strength scales every step inside that layer. Changed is in grey levels out of 255. Left is how much of the grain remains after the JPEG test.</small>
+    </section>
+    <section class="panel" id="histogram">
+      <h2>Histogram</h2>
+      <canvas id="hist" aria-label="Luma histogram of the original and filtered image"></canvas>
+      <table>
+        <thead><tr><th></th><th scope="col">Mean</th><th scope="col">Std dev</th></tr></thead>
+        <tbody>
+          <tr><th scope="row"><i class="key a"></i>Original</th><td id="mean-a">–</td><td id="std-a">–</td></tr>
+          <tr><th scope="row"><i class="key b"></i>Filtered</th><td id="mean-b">–</td><td id="std-b">–</td></tr>
+        </tbody>
+      </table>
+    </section>
+    <section class="panel" id="stats">
+      <h2>Moved from original</h2>
+      <table>
+        <thead><tr><th scope="col">Statistic</th><th scope="col">Saved</th><th scope="col">Re-saved</th></tr></thead>
+        <tbody id="structure"></tbody>
+      </table>
+    </section>
+  </div>
 </main>
-<aside>
-  <header>
-    <h1>Edge Noise</h1>
-    <p>Hides tiny changes in every detail layer, in luma and colour. Saves a JPG. Images stay on your device.</p>
-  </header>
-  <section id="results" hidden aria-label="Results">
-    <div class="score"><span id="survive-label"></span><b id="survival"></b><small id="survival-delta"></small></div>
-    <div class="score"><span>Similar to original</span><b id="similarity"></b><small id="similarity-delta"></small></div>
-    <table>
-      <caption>How much of each layer survives</caption>
-      <thead><tr><th scope="col">Detail size</th><th scope="col">Luma</th><th scope="col">Colour</th></tr></thead>
-      <tbody id="layers"></tbody>
-    </table>
-    <table>
-      <caption>How far the statistics moved from the original</caption>
-      <thead><tr><th scope="col">Statistic</th><th scope="col">Saved</th><th scope="col">Re-saved</th></tr></thead>
-      <tbody id="structure"></tbody>
-    </table>
-  </section>
-  <p id="status" role="status">Loading the image engine…</p>
-  <div>
-    <div class="row"><label for="strength">Strength</label><output id="strength-out"></output></div>
-    <input type="range" id="strength" min="0" max="4" step="0.1" value="1" aria-describedby="strength-hint">
-    <small id="strength-hint">Higher: change is easier to see. Lower: closer to the original. Survival moves only a little.</small>
-  </div>
-  <div>
-    <div class="row"><label for="balance">Fine or coarse detail</label><output id="balance-out"></output></div>
-    <input type="range" id="balance" min="-1" max="1" step=".1" value=".3" aria-describedby="balance-hint">
-    <small id="balance-hint">Towards coarse: much better survival. Towards fine: crisper grain, but JPEG removes most of it.</small>
-  </div>
-  <div>
-    <div class="row"><label for="colour">Colour change</label><output id="colour-out"></output></div>
-    <input type="range" id="colour" min="0" max="2" step=".1" value=".4" aria-describedby="colour-hint">
-    <small id="colour-hint">Higher: more change in colour. Lower: mostly brightness, which survives better.</small>
-  </div>
-  <div>
-    <div class="row"><label for="edge">Edges and texture</label><output id="edge-out"></output></div>
-    <input type="range" id="edge" min="0" max="5" step="0.25" value="2" aria-describedby="edge-hint">
-    <small id="edge-hint">Higher: more change where detail hides it.</small>
-  </div>
-  <div>
-    <div class="row"><label for="smooth">Smooth areas</label><output id="smooth-out"></output></div>
-    <input type="range" id="smooth" min="0" max="5" step=".1" value=".6" aria-describedby="smooth-hint">
-    <small id="smooth-hint">Higher: more change in skies and walls, where it shows first. 0 leaves them alone.</small>
-  </div>
-  <div>
-    <div class="row"><label for="test_quality">Test at JPEG quality</label><output id="test_quality-out"></output></div>
-    <input type="range" id="test_quality" min="30" max="95" step="5" value="75" aria-describedby="test_quality-hint">
-    <small id="test_quality-hint">Doesn’t change the image. Sets how hard the survival test compresses. Lower is harsher.</small>
-  </div>
-  <details open>
-    <summary>Structure</summary>
-  <div>
-    <div class="row"><label for="rotate">Channel rotation</label><output id="rotate-out"></output></div>
-    <input type="range" id="rotate" min="0" max="15" step="0.5" value="2" aria-describedby="rotate-hint">
-    <small id="rotate-hint">Moves channel covariance. Higher: colours drift in hue. Greys stay grey.</small>
-  </div>
-  <div>
-    <div class="row"><label for="remap">Local tone remap</label><output id="remap-out"></output></div>
-    <input type="range" id="remap" min="0" max="30" step="1" value="4" aria-describedby="remap-hint">
-    <small id="remap-hint">Moves local tones. Higher: patches get lighter or darker, and skies can look uneven.</small>
-  </div>
-  <div>
-    <div class="row"><label for="shift">Directional shift</label><output id="shift-out"></output></div>
-    <input type="range" id="shift" min="0" max="1" step="0.05" value="0.3" aria-describedby="shift-hint">
-    <small id="shift-hint">Moves gradient covariance. Around 0.3 it mostly cancels the softening from resampling; higher moves it more, but outlines start to wobble.</small>
-  </div>
-  <div>
-    <div class="row"><label for="swap">Patch swaps</label><output id="swap-out"></output></div>
-    <input type="range" id="swap" min="0" max="100" step="5" value="50" aria-describedby="swap-hint">
-    <small id="swap-hint">Higher: more texture blocks are replaced by look-alikes. Moves the statistics only a little, because clean edges are skipped.</small>
-  </div>
-  </details>
-  <details>
-    <summary>Resampling and camera</summary>
-  <div>
-    <div class="row"><label for="resample">Resample through</label><output id="resample-out"></output></div>
-    <input type="range" id="resample" min="50" max="100" step="5" value="90" aria-describedby="resample-hint">
-    <small id="resample-hint">Lower: softer image. 100% turns it off.</small>
-  </div>
-  <div>
-    <label for="demosaic">Rebuild Bayer mosaic with</label>
-    <select id="demosaic">
-      <option value="malvar">Malvar-He-Cutler (sharper)</option>
-      <option value="bilinear">Bilinear (softer, more fringes)</option>
-    </select>
-  </div>
-  <div>
-    <div class="row"><label for="camera">Camera effect</label><output id="camera-out"></output></div>
-    <input type="range" id="camera" min="0" max="100" step="5" value="30" aria-describedby="camera-hint">
-    <small id="camera-hint">Higher: more of the Bayer and colour-matrix look, with more colour fringes at sharp edges. 0 turns it off.</small>
-  </div>
-  <div>
-    <div class="row"><label for="ccm_strength">Colour matrix</label><output id="ccm_strength-out"></output></div>
-    <input type="range" id="ccm_strength" min="0" max="100" step="5" value="100" aria-describedby="ccm_strength-hint">
-    <small id="ccm_strength-hint">Higher: more mixing between red, green and blue. Overall colours stay the same.</small>
-  </div>
-  <div>
-    <div class="row"><label for="edge_percent">Edge coverage limit</label><output id="edge_percent-out"></output></div>
-    <input type="range" id="edge_percent" min="1" max="50" step="1" value="10" aria-describedby="edge_percent-hint">
-    <small id="edge_percent-hint">Higher: more of the image counts as an edge.</small>
-  </div>
-  <div>
-    <div class="row"><label for="sigma">Ignore fine detail</label><output id="sigma-out"></output></div>
-    <input type="range" id="sigma" min="0.5" max="5" step="0.1" value="1" aria-describedby="sigma-hint">
-    <small id="sigma-hint">Higher: only large, clear edges count.</small>
-  </div>
-  </details>
-  <div class="actions">
-    <a id="save" class="button">Download</a>
-    <button id="pick" type="button">Choose image</button>
-    <input type="file" id="file" hidden>
-  </div>
+
+<aside aria-label="Settings">
+    <section class="panel" id="scores">
+      <div><span id="survive-label">Survives JPEG 75</span><b id="survival">–</b><small id="survival-delta"></small></div>
+      <div><span>Similar to original</span><b id="similarity">–</b><small id="similarity-delta"></small></div>
+    </section>
+    <section class="panel">
+      <h2>Grain</h2>
+      <div class="ctls">
+      <div class="ctl"><label for="strength">Strength</label><output id="strength-out" for="strength"></output>
+        <input type="range" id="strength" min="0" max="4" step="0.1" value="1" aria-describedby="strength-hint">
+        <small id="strength-hint">Higher is easier to see. Lower stays closer to the original.</small></div>
+      <div class="ctl"><label for="balance">Fine or coarse</label><output id="balance-out" for="balance"></output>
+        <input type="range" id="balance" min="-1" max="1" step="0.1" value="0.3" aria-describedby="balance-hint">
+        <small id="balance-hint">Coarse survives JPEG much better. Fine is crisper but mostly lost.</small></div>
+      <div class="ctl"><label for="colour">Colour</label><output id="colour-out" for="colour"></output>
+        <input type="range" id="colour" min="0" max="2" step="0.1" value="0.4" aria-describedby="colour-hint">
+        <small id="colour-hint">Higher adds more colour change. Lower keeps it in brightness, which survives better.</small></div>
+      <div class="ctl"><label for="edge">Edges and texture</label><output id="edge-out" for="edge"></output>
+        <input type="range" id="edge" min="0" max="5" step="0.25" value="2" aria-describedby="edge-hint">
+        <small id="edge-hint">Higher puts more change where detail hides it.</small></div>
+      <div class="ctl"><label for="smooth">Smooth areas</label><output id="smooth-out" for="smooth"></output>
+        <input type="range" id="smooth" min="0" max="5" step="0.1" value="0.6" aria-describedby="smooth-hint">
+        <small id="smooth-hint">Higher shows first in skies and walls. 0 leaves them alone.</small></div>
+      <div class="ctl"><label for="test_quality">Test at JPEG quality</label><output id="test_quality-out" for="test_quality"></output>
+        <input type="range" id="test_quality" min="30" max="95" step="5" value="75" aria-describedby="test_quality-hint">
+        <small id="test_quality-hint">Doesn’t change the image, only the survival test. Lower is harsher.</small></div>
+      </div>
+    </section>
+    <section class="panel">
+      <h2>Structure</h2>
+      <div class="ctls">
+      <div class="ctl"><label for="rotate">Channel rotation</label><output id="rotate-out" for="rotate"></output>
+        <input type="range" id="rotate" min="0" max="15" step="0.5" value="2" aria-describedby="rotate-hint">
+        <small id="rotate-hint">Moves channel covariance. Higher makes colours drift in hue; greys stay grey.</small></div>
+      <div class="ctl"><label for="remap">Tone remap</label><output id="remap-out" for="remap"></output>
+        <input type="range" id="remap" min="0" max="30" step="1" value="4" aria-describedby="remap-hint">
+        <small id="remap-hint">Moves local tones and co-occurrence. Higher makes areas uneven.</small></div>
+      <div class="ctl"><label for="shift">Directional shift</label><output id="shift-out" for="shift"></output>
+        <input type="range" id="shift" min="0" max="1" step="0.05" value="0.3" aria-describedby="shift-hint">
+        <small id="shift-hint">Moves gradient covariance. Around 0.3 it cancels some softening from resampling; near 1 outlines wobble.</small></div>
+      <div class="ctl"><label for="swap">Patch swaps</label><output id="swap-out" for="swap"></output>
+        <input type="range" id="swap" min="0" max="100" step="5" value="50" aria-describedby="swap-hint">
+        <small id="swap-hint">Swaps texture blocks for look-alikes. Moves the statistics only a little.</small></div>
+      </div>
+    </section>
+    <section class="panel">
+      <h2>Resampling and camera</h2>
+      <div class="ctls">
+      <div class="ctl"><label for="resample">Resample through</label><output id="resample-out" for="resample"></output>
+        <input type="range" id="resample" min="50" max="100" step="5" value="90" aria-describedby="resample-hint">
+        <small id="resample-hint">Lower is softer. 100% turns it off.</small></div>
+      <div class="ctl"><label for="camera">Camera effect</label><output id="camera-out" for="camera"></output>
+        <input type="range" id="camera" min="0" max="100" step="5" value="30" aria-describedby="camera-hint">
+        <small id="camera-hint">Higher adds more of the Bayer look, with colour fringes at sharp edges.</small></div>
+      <div class="ctl"><label for="ccm_strength">Colour matrix</label><output id="ccm_strength-out" for="ccm_strength"></output>
+        <input type="range" id="ccm_strength" min="0" max="100" step="5" value="100" aria-describedby="ccm_strength-hint">
+        <small id="ccm_strength-hint">Higher mixes red, green and blue more. Overall colours stay the same.</small></div>
+      <div class="ctl"><label for="demosaic">Demosaic</label>
+        <select id="demosaic"><option value="malvar">Malvar-He-Cutler</option><option value="bilinear">Bilinear</option></select>
+        <small>Malvar is sharper. Bilinear is softer with more fringes.</small></div>
+      <div class="ctl"><label for="edge_percent">Edge coverage limit</label><output id="edge_percent-out" for="edge_percent"></output>
+        <input type="range" id="edge_percent" min="1" max="50" step="1" value="10" aria-describedby="edge_percent-hint">
+        <small id="edge_percent-hint">Higher counts more of the image as edges.</small></div>
+      <div class="ctl"><label for="sigma">Ignore fine detail</label><output id="sigma-out" for="sigma"></output>
+        <input type="range" id="sigma" min="0.5" max="5" step="0.1" value="1" aria-describedby="sigma-hint">
+        <small id="sigma-hint">Higher counts only large, clear edges.</small></div>
+      </div>
+    </section>
 </aside>
-<script type="module">
-const $ = (id) => document.getElementById(id);
-const MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
-               bmp: "image/bmp", avif: "image/avif", ico: "image/x-icon" };
-const RAW = /\.(arw|cr2|cr3|dng|nef|nrw|orf|pef|raf|raw|rw2|srw)$/i;
 
-const worker = new Worker("worker.js?v=6", { type: "module" });
-let image = null;              // { name, bytes, seed }
-let urls = {};                 // source / map / change / output object URLs
-let last = null;               // previous scores, to show what a slider did
-let ready = false, dead = false, busy = false, queued = false, jobId = 0, loadId = 0, timer;
-
-function say(text, bad = false) {
-  $("status").textContent = text;
-  $("status").classList.toggle("bad", bad);
-}
-
-function setUrl(key, data, type = "image/png") {
-  if (urls[key]) URL.revokeObjectURL(urls[key]);
-  urls[key] = data ? URL.createObjectURL(new Blob([data], { type })) : null;
-}
-
-function show() {
-  const key = document.querySelector("[name=view]:checked").value;
-  const url = urls[key] || urls.source;
-  $("view").hidden = !url;
-  if (url) $("view").src = url;
-  $("view").alt = { source: "Original image", map: "Strength map: brighter areas change more", change: "Change from the original, amplified 8 times", output: "Filtered image" }[key];
-}
-
-function disableSave() {
-  $("save").removeAttribute("href");
-  $("save").textContent = "Download";
-}
-
-// Only one job runs at a time; changes made meanwhile collapse into one rerun.
-function run() {
-  if (!image || dead) return;
-  disableSave();
-  if (busy) { queued = true; return; }
-  busy = true;
-  say(ready ? "Filtering…" : "Loading the image engine…");
-  const options = { seed: image.seed, demosaic: $("demosaic").value };
-  for (const id in FORMAT) options[id] = $(id).value / (PERCENT.has(id) ? 100 : 1);
-  worker.postMessage({
-    id: ++jobId, name: image.name, bytes: image.bytes, wantSource: !urls.source, options,
-  });
-}
-
-function delta(id, now, before) {
-  const d = Math.round(now) - Math.round(before ?? now);
-  $(id).textContent = before === undefined ? "" : d ? `${d > 0 ? "up" : "down"} ${Math.abs(d)} from last setting` : "same as last setting";
-}
-
-function showResults(m) {
-  const none = m.survival === undefined || m.survival === null;
-  $("results").hidden = false;
-  $("survive-label").textContent = `Survives JPEG ${m.quality}`;
-  $("survival").textContent = none ? "None" : `${Math.round(m.survival)}%`;
-  $("similarity").textContent = `${Math.round(m.similarity)}%`;
-  delta("survival-delta", m.survival ?? 0, last?.survival);
-  delta("similarity-delta", m.similarity, last?.similarity);
-  last = { survival: m.survival ?? 0, similarity: m.similarity };
-  $("layers").replaceChildren(...(m.layers || []).map((row, i) => {
-    const tr = document.createElement("tr");
-    const th = document.createElement("th");
-    th.scope = "row";
-    th.textContent = `${2 << i}–${4 << i} px`;
-    tr.append(th, ...row.map((v) => {
-      const td = document.createElement("td");
-      td.textContent = v === undefined || v === null ? "off" : `${Math.round(v)}%`;
-      td.style.setProperty("--v", `${v || 0}%`);
-      return td;
-    }));
-    return tr;
-  }));
-  const names = ["Channel covariance", "Co-occurrence", "Gradient covariance", "Local tones"];
-  $("structure").replaceChildren(...m.structure.map((row, i) => {
-    const tr = document.createElement("tr");
-    const th = document.createElement("th");
-    th.scope = "row";
-    th.textContent = names[i];
-    tr.append(th, ...row.map((v) => {
-      const td = document.createElement("td");
-      td.textContent = v === undefined || v === null ? "n/a" : i === 3 ? `${v.toFixed(1)} levels` : `${v.toFixed(1)}%`;
-      return td;
-    }));
-    return tr;
-  }));
-  say(none ? "No grain applied. Raise Strength, Edges or Smooth areas. Pure black and white are left alone." : "");
-}
-
-worker.onmessage = ({ data: m }) => {
-  if (m.type === "ready") {
-    ready = true;
-    say(busy ? "Filtering…" : "Ready.");
-    return;
-  }
-  if (m.type === "fatal") {
-    dead = true;
-    say(`The image engine didn't load (${m.message}). Check your connection and reload the page.`, true);
-    return;
-  }
-  busy = false;
-  if (queued) { queued = false; run(); return; }
-  if (m.type === "error") { retryDecoded(m.message); return; }
-
-  if (m.source) setUrl("source", m.source);
-  setUrl("map", m.map, "image/jpeg");
-  setUrl("change", m.change, "image/jpeg");
-  setUrl("output", m.output, "image/jpeg");
-  $("save").href = urls.output;
-  $("save").download = m.name;
-  $("save").textContent = `Download ${m.name}`;
-  showResults(m);
-  show();
-};
-worker.onerror = () => {
-  dead = true;
-  say("The image engine didn't load. Check your connection and reload the page.", true);
-};
-
-// Pyodide's Pillow lacks some decoders (AVIF, for one). If the browser can
-// read the file, hand Python a PNG of it instead.
-async function retryDecoded(message) {
-  const failed = image;
-  if (!failed.decoded) {
-    say("Decoding with the browser…");
-    try {
-      const png = await rasterise(new File([failed.bytes], failed.name));
-      const bytes = await png.arrayBuffer();
-      if (image !== failed) return;
-      image = { ...failed, name: png.name, bytes, decoded: true };
-      setUrl("source", bytes);
-      show();
-      run();
-      return;
-    } catch {
-      if (image !== failed) return;
-    }
-  }
-  say(`Couldn't process ${failed.name}: ${message}. If it's a valid image, try edge_noise.py on it.`, true);
-}
-
-// Draw a file with the browser and return it as a PNG.
-async function rasterise(file) {
-  const svg = /\.svg$/i.test(file.name);
-  const url = URL.createObjectURL(new Blob([file], svg ? { type: "image/svg+xml" } : {}));
-  try {
-    const img = new Image();
-    img.src = url;
-    await img.decode();
-    const canvas = document.createElement("canvas");
-    canvas.width = img.naturalWidth || 1024;
-    canvas.height = img.naturalHeight || 1024;
-    canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise((done) => canvas.toBlob(done, "image/png"));
-    return new File([blob], file.name.replace(/(\.[^.]*)?$/, ".png"));
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
-
-async function load(file) {
-  if (!file) return;
-  if (RAW.test(file.name)) {
-    say("Camera RAW doesn't work in the browser. Use edge_noise.py for this file, or export it as TIFF.", true);
-    return;
-  }
-  const id = ++loadId;
-  disableSave();
-  say("Reading the image…");
-  let bytes, name;
-  try {
-    if (/\.svg$/i.test(file.name)) file = await rasterise(file);
-    name = file.name;
-    bytes = await file.arrayBuffer();
-  } catch {
-    say(`Couldn't read ${file.name}.`, true);
-    return;
-  }
-  if (id !== loadId) return;
-  image = { name, bytes, seed: Math.floor(Math.random() * 2 ** 31) };
-  for (const key of Object.keys(urls)) setUrl(key, null);
-  const type = MIME[name.split(".").pop().toLowerCase()];
-  if (type) setUrl("source", bytes, type);
-  last = null;
-  $("results").hidden = true;
-  $("drop").hidden = true;
-  $("views").hidden = false;
-  show();
-  run();
-}
-
-const FORMAT = {
-  strength: (v) => (v ? `${v}×` : "Off"), balance: (v) => (v ? `${v > 0 ? "Coarse" : "Fine"} ${Math.abs(v)}` : "Even"),
-  colour: (v) => (v ? `${v}×` : "Off"), edge: (v) => `${v}×`, smooth: (v) => (v ? `${v}×` : "Off"),
-  rotate: (v) => (v ? `${v}°` : "Off"), remap: (v) => (v ? `${v}%` : "Off"),
-  shift: (v) => (v ? `${v} px` : "Off"), swap: (v) => (v ? `${v}%` : "Off"), test_quality: (v) => v, resample: (v) => (v === 100 ? "Off" : `${v}%`), camera: (v) => (v ? `${v}%` : "Off"),
-  ccm_strength: (v) => (v ? `${v}%` : "Off"), edge_percent: (v) => `${v}%`, sigma: (v) => v.toFixed(1),
-};
-const PERCENT = new Set(["remap", "swap", "resample", "camera", "ccm_strength"]);
-function labels() {
-  for (const id in FORMAT) $(`${id}-out`).value = FORMAT[id](+$(id).value);
-  $("ccm_strength").disabled = $("demosaic").disabled = $("camera").value === "0";
-}
-labels();
-
-for (const id of [...Object.keys(FORMAT), "demosaic"]) {
-  $(id).addEventListener("input", () => {
-    labels();
-    clearTimeout(timer);
-    timer = setTimeout(run, 200);
-  });
-}
-$("views").addEventListener("change", show);
-$("view").addEventListener("click", (e) => {
-  // Zoom to actual pixels around the point that was clicked, or back to fit.
-  const box = $("view").getBoundingClientRect();
-  const x = (e.clientX - box.left) / box.width, y = (e.clientY - box.top) / box.height;
-  if ($("stage").classList.toggle("full")) {
-    $("stage").scrollTo(x * $("view").offsetWidth - $("stage").clientWidth / 2,
-                        y * $("view").offsetHeight - $("stage").clientHeight / 2);
-  }
-});
-$("pick").addEventListener("click", () => $("file").click());
-$("file").addEventListener("change", (e) => { load(e.target.files[0]); e.target.value = ""; });
-addEventListener("paste", (e) => load(e.clipboardData.files[0]));
-addEventListener("dragover", (e) => { e.preventDefault(); $("stage").classList.add("over"); });
-addEventListener("dragleave", (e) => { if (!e.relatedTarget) $("stage").classList.remove("over"); });
-addEventListener("drop", (e) => {
-  e.preventDefault();
-  $("stage").classList.remove("over");
-  load(e.dataTransfer.files[0]);
-});
-</script>
+<footer id="foot">
+  <span id="status" role="status">Loading the image engine…</span>
+  <span id="probe"></span>
+  <span id="info"></span>
+</footer>
+<script type="module" src="app.js?v=7"></script>
 </body>
 </html>

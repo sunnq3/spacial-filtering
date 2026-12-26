@@ -6,8 +6,8 @@ always saves the result as `<name>_FILTER.jpg`.
 1. The image is resampled, then partly blended with a simulated camera colour
    pipeline: Bayer mosaic, Malvar-He-Cutler or bilinear demosaicing, and a 3x3
    colour-correction matrix.
-2. Four structure steps move statistics rather than add noise: a near-identity
-   PCA rotation of the colour channels, local rank remapping, sub-pixel shifts
+2. The image is split into five detail layers and a base. Inside each one, four
+   structure steps move statistics rather than add noise: a near-identity PCA rotation of the colour channels, local rank remapping, sub-pixel shifts
    along the structure tensor, and swaps of small texture patches.
 3. Spatial filtering (Gaussian, Sobel, high-pass), local contrast and a logical
    edge mask decide how strongly each pixel may change.
@@ -24,6 +24,9 @@ https://sunnq3.github.io/spacial-filtering/
 The page runs `edge_noise.py` itself through Pyodide, so images never leave the
 device. Camera RAW is command line only, and so is JPEG 2000 in most browsers.
 
+The original, filtered and difference windows zoom and pan together: scroll to zoom,
+drag to pan, `0` to fit. The interface font is IBM Plex (SIL Open Font License).
+
 To run it locally: `python -m http.server`, then open http://localhost:8000
 
 ## Command line
@@ -34,6 +37,7 @@ To run it locally: `python -m http.server`, then open http://localhost:8000
 - `--strength 1` sets the overall size of the change
 - `--balance 0.3` runs from -1 (fine) to 1 (coarse); coarse survives better
 - `--colour 0.4`, `--edge 2` and `--smooth 0.6` set where the change goes
+- `--layers 1 1 1 1 1 1` scales everything per layer, fine to coarse, then the base
 - `--rotate 2`, `--remap 0.04`, `--shift 0.3` and `--swap 0.5` set the structure steps
 - `--test-quality 75` sets the JPEG quality used to measure survival
 - `--camera 0.3`, `--demosaic`, `--bayer`, `--ccm-strength` and `--ccm` control the
