@@ -5,7 +5,7 @@ Pipeline
   1. Resampling         scale down and back to the original size
   2. Spatial filtering  Gaussian low-pass, Sobel gradient, high-pass residual
   3. Logical masking    edge = (gradient is strong) AND (high-pass is strong)
-  4. DCT modification   shift mid-frequency luma coefficients in every 8x8 block,
+  4. DCT modification   shift a few mid-frequency luma coefficients per 8x8 block,
                         with one level for edge blocks and one for smooth blocks
   5. JPEG output        saved as <name>_FILTER.jpg
 
@@ -13,7 +13,7 @@ Shifts are multiples of the JPEG quantization step at --survive quality, on
 JPEG's own 8x8 grid, so recompressing at that quality doesn't round them away.
 
     python edge_noise.py photo.png            ->  photo_FILTER.jpg
-    python edge_noise.py *.png --edge 3 --smooth 1.5 --save-mask
+    python edge_noise.py *.png --count 4 --smooth 1 --save-mask
 
 Requires:  pip install pillow numpy
 Optional:  pip install pillow-heif  (HEIC/HEIF)
@@ -49,8 +49,10 @@ Q50 = np.array([[16, 11, 10, 16, 24, 40, 51, 61],
                 [72, 92, 95, 98, 112, 100, 103, 99]])
 
 # Mid band: diagonals 3-5 of the 8x8 block (0 is the average, 14 the finest).
+# Row 0 and column 0 are left out: they draw straight stripes, which the eye
+# picks up more easily than the diagonal patterns of the other nine.
 _v, _u = np.mgrid[:8, :8]
-MID = (_u + _v >= 3) & (_u + _v <= 5)
+MID = (_u + _v >= 3) & (_u + _v <= 5) & (_u > 0) & (_v > 0)
 
 # Orthonormal DCT-II matrix: coefficients = D @ block @ D.T
 DCT = np.sqrt(2 / 8) * np.cos((2 * _u + 1) * _v * np.pi / 16)
@@ -141,17 +143,25 @@ def quant_steps(quality):
 def modify_mid_band(rgb, edge_blocks, args, rng):
     """Shift mid-band coefficients. Returns (rgb, original DCT, shifts)."""
     steps = quant_steps(args.survive) * MID
+    count = min(args.count, int(MID.sum()))
     # Pure white, black and saturated colours would clip half of each change,
-    # so leave headroom of twice its RMS size in smooth areas.
-    room = min(2 * args.smooth * float(np.sqrt((steps**2).sum() / 64)), 100)
+    # so leave headroom of three times its RMS size in smooth areas.
+    room = min(3 * args.smooth * float(np.sqrt((steps**2).sum() / MID.sum() * count / 64)), 100)
     rgb = np.clip(rgb, room, 255 - room)
     luma = rgb @ LUMA
     coefficients = forward_dct(luma)
 
-    # Equal size with a random sign gives an even texture in every block.
+    # Survival depends on the size of each shift, visibility on how many there
+    # are, so change only `count` positions, picked at random in every block.
+    order = np.where(MID, rng.random(coefficients.shape, dtype=np.float32), 2)
+    order = order.reshape(*order.shape[:2], 64)
+    picked = np.zeros(order.shape, bool)
+    np.put_along_axis(picked, np.argpartition(order, count - 1)[..., :count], True, -1)
+    picked = picked.reshape(coefficients.shape)
+
     signs = rng.integers(0, 2, coefficients.shape, dtype=np.int8) * 2 - 1
     level = np.where(edge_blocks, args.edge, args.smooth).astype(np.float32)
-    shifts = signs * level[..., None, None] * steps
+    shifts = signs * level[..., None, None] * steps * picked
 
     changed = inverse_dct(coefficients + shifts, luma.shape)
     # Adding the same amount to R, G and B changes luma and leaves chroma alone.
@@ -250,10 +260,13 @@ def main():
     p = argparse.ArgumentParser(
         description="Modify mid-frequency DCT coefficients, guided by an edge mask.")
     p.add_argument("images", nargs="+", type=Path)
-    p.add_argument("--edge", type=float, default=2,
-                   help="level in edge blocks, in quantization steps (default 2)")
-    p.add_argument("--smooth", type=float, default=1,
-                   help="level everywhere else; 0 limits changes to edges (default 1)")
+    p.add_argument("--count", type=int, default=3,
+                   help="coefficients changed per 8x8 block, 1-9; fewer is less visible (default 3)")
+    p.add_argument("--edge", type=float, default=1.25,
+                   help="level in edge blocks, in quantization steps (default 1.25)")
+    p.add_argument("--smooth", type=float, default=0.75,
+                   help="level everywhere else; 0 limits changes to edges, and below about "
+                        "0.6 changes stop surviving (default 0.75)")
     p.add_argument("--survive", type=int, default=75,
                    help="JPEG quality the changes should survive (default 75)")
     p.add_argument("--resample", type=float, default=0.9,
@@ -270,9 +283,10 @@ def main():
                    help="also write the edge blocks as <name>_MASK.png")
     args = p.parse_args()
     if (args.sigma <= 0 or args.edge < 0 or args.smooth < 0 or not 0 < args.resample <= 1
+            or not 1 <= args.count <= 9
             or not 0 <= args.edge_percent <= 100
             or not 1 <= args.survive <= 100 or not 1 <= args.quality <= 100):
-        p.error("need sigma > 0, levels >= 0, resample in 0-1, edge-percent in 0-100, "
+        p.error("need sigma > 0, levels >= 0, count in 1-9, resample in 0-1, edge-percent in 0-100, "
                 "and qualities in 1-100")
 
     failed = False

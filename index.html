@@ -72,15 +72,19 @@
 <aside>
   <header>
     <h1>Edge Noise</h1>
-    <p>Shifts mid-frequency 8×8 DCT coefficients, harder at edges. Saves a JPG. Images stay on your device.</p>
+    <p>Shifts a few mid-frequency DCT coefficients per 8×8 block, harder at edges. Saves a JPG. Images stay on your device.</p>
   </header>
   <div>
+    <div class="row"><label for="count">Changes per 8×8 block</label><output id="count-out"></output></div>
+    <input type="range" id="count" min="1" max="9" step="1" value="3">
+  </div>
+  <div>
     <div class="row"><label for="edge">Edge strength</label><output id="edge-out"></output></div>
-    <input type="range" id="edge" min="0" max="6" step="0.25" value="2">
+    <input type="range" id="edge" min="0" max="6" step="0.25" value="1.25">
   </div>
   <div>
     <div class="row"><label for="smooth">Smooth-area strength</label><output id="smooth-out"></output></div>
-    <input type="range" id="smooth" min="0" max="4" step="0.25" value="1">
+    <input type="range" id="smooth" min="0" max="4" step="0.25" value="0.75">
   </div>
   <div>
     <div class="row"><label for="survive">Survive JPEG quality</label><output id="survive-out"></output></div>
@@ -148,7 +152,7 @@ function run() {
   say(ready ? "Filtering…" : "Loading the image engine…");
   worker.postMessage({
     id: ++jobId, name: image.name, bytes: image.bytes, seed: image.seed, wantSource: !urls.source,
-    edge: +$("edge").value, smooth: +$("smooth").value, survive: +$("survive").value,
+    count: +$("count").value, edge: +$("edge").value, smooth: +$("smooth").value, survive: +$("survive").value,
     resample: $("resample").value / 100, edgePercent: +$("percent").value, sigma: +$("sigma").value,
   });
 }
@@ -255,7 +259,7 @@ async function load(file) {
 }
 
 const FORMAT = {
-  edge: (v) => `${v}×`, smooth: (v) => (v ? `${v}×` : "Off"), survive: (v) => v,
+  count: (v) => v, edge: (v) => `${v}×`, smooth: (v) => (v ? `${v}×` : "Off"), survive: (v) => v,
   resample: (v) => (v === 100 ? "Off" : `${v}%`), percent: (v) => `${v}%`, sigma: (v) => v.toFixed(1),
 };
 function labels() {
