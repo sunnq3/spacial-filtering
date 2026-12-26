@@ -16,8 +16,9 @@ Pipeline
   7. Kurtosis           the three finest layers are reshaped until they are as
                         heavy-tailed as in the original
   8. JPEG output        saved a few times at one quality until it settles, which
-                        keeps error levels (ELA) low, as <name>_FILTER.jpg; then re-saved in memory at
-                        --test-quality to measure how much of each layer is left
+                        keeps error levels (ELA) low, as <name>_FILTER.jpg; then
+                        re-saved in memory at --test-quality to measure how much
+                        of each layer is left
 
     python edge_noise.py photo.png            ->  photo_FILTER.jpg
     python edge_noise.py *.png --strength 1.5 --balance 0.6 --save-mask
@@ -29,6 +30,7 @@ Optional:  pip install pillow-heif  (HEIC/HEIF)
 """
 import argparse
 import io
+import shutil
 import sys
 from pathlib import Path
 
@@ -46,10 +48,17 @@ RAW_EXTS = {".arw", ".cr2", ".cr3", ".dng", ".nef", ".nrw", ".orf", ".pef",
 LUMA = np.float32([0.299, 0.587, 0.114])
 
 LAYERS = 5          # octaves: details of about 2-4, 4-8, 8-16, 16-32, 32-64 px
-SAMPLE = 1536       # largest side of the centre crop used for measurements
+SAMPLE = 1024       # largest side of the centre crop used for measurements
+KEEP = 16_000_000   # keep grain between runs up to this many pixels, to limit memory
 
 
 # ---------------------------------------------------------------- filtering
+
+def strips(height, width):
+    """Row slices small enough for the CPU cache; much faster on big images."""
+    rows = max(2, 65536 // max(width, 1) // 2 * 2)       # even, to keep Bayer order
+    return [slice(top, min(top + rows, height)) for top in range(0, height, rows)]
+
 
 def convolve_1d(img, kernel, axis):
     """Convolve a 2-D array with a 1-D kernel, replicating the borders."""
@@ -60,15 +69,13 @@ def convolve_1d(img, kernel, axis):
     h, w = img.shape
     out = np.zeros_like(img)
     taps = [(i, float(k)) for i, k in enumerate(kernel[::-1]) if k]
-    # Strips small enough for the CPU cache are much faster on large images.
-    strip = max(1, 65536 // max(w, 1))
-    part = np.empty((strip, w), img.dtype)
-    for top in range(0, h, strip):
-        rows = min(strip, h - top)
-        target, scratch = out[top:top + rows], part[:rows]
+    scratch = None
+    for part in strips(h, w):
+        target = out[part]
+        scratch = np.empty_like(target) if scratch is None else scratch[:len(target)]
         for i, weight in taps:
-            y, x = (top + i, 0) if axis == 0 else (top, i)
-            np.multiply(padded[y:y + rows, x:x + w], weight, out=scratch)
+            y, x = (part.start + i, 0) if axis == 0 else (part.start, i)
+            np.multiply(padded[y:y + len(target), x:x + w], weight, out=scratch)
             target += scratch
     return out
 
@@ -102,7 +109,8 @@ def edge_mask(gray, sigma, edge_percent, floor=0.01):
     high = np.abs(gray - low)
 
     # Keep the strongest gradients; `floor` stops flat areas from qualifying.
-    strong_gradient = gradient > max(np.percentile(gradient, 100 - edge_percent), floor)
+    some = gradient.ravel()[::max(1, gradient.size // 1_000_000)]
+    strong_gradient = gradient > max(np.percentile(some, 100 - edge_percent), floor)
     # Smoothing the residual closes the zero crossing at the edge's centre.
     high_frequency = gaussian_blur(high, sigma) > floor / 2
     return np.logical_and(strong_gradient, high_frequency)
@@ -137,14 +145,16 @@ KERNELS = {
 }
 
 
-def convolve_2d(img, kernel):
-    """Convolve with a small symmetric kernel."""
+def convolve_site(padded, kernel, y, x, shape):
+    """Convolve with a small symmetric kernel at every second row and column.
+
+    `padded` has 2 extra pixels on each side; (y, x) is the first site.
+    """
     r = len(kernel) // 2
-    h, w = img.shape
-    padded = np.pad(img, r, mode="reflect")          # reflect keeps Bayer order
-    out = np.zeros_like(img)
-    for y, x in np.argwhere(kernel):
-        out += float(kernel[y, x]) * padded[y:y + h, x:x + w]
+    out = np.zeros(shape, padded.dtype)
+    for ky, kx in np.argwhere(kernel):
+        top, left = y + 2 - r + ky, x + 2 - r + kx
+        out += float(kernel[ky, kx]) * padded[top::2, left::2][:shape[0], :shape[1]]
     return out
 
 
@@ -162,23 +172,40 @@ def mosaic(rgb, pattern):
     return raw
 
 
-def demosaic(raw, pattern, method):
-    """Interpolate the two missing colours at every pixel."""
+def demosaic(padded, pattern, method):
+    """Interpolate the two missing colours. `padded` has 2 extra pixels a side."""
     k = KERNELS[method]
-    cross, diagonal = convolve_2d(raw, k["cross"]), convolve_2d(raw, k["diagonal"])
-    row, column = convolve_2d(raw, k["row"]), convolve_2d(raw, k["row"].T)
+    raw = padded[2:-2, 2:-2]
     out = np.empty((*raw.shape, 3), raw.dtype)
     for y, x in np.ndindex(2, 2):
         site, colour = bayer_sites(pattern, y, x)
         out[(*site, colour)] = raw[site]
+        fill = lambda kernel: convolve_site(padded, kernel, y, x, raw[site].shape)
         if colour == 1:
             beside = "RGB".index(pattern[2 * y + (1 - x)])
-            out[(*site, beside)] = row[site]
-            out[(*site, 2 - beside)] = column[site]
+            out[(*site, beside)] = fill(k["row"])
+            out[(*site, 2 - beside)] = fill(k["row"].T)
         else:
-            out[(*site, 1)] = cross[site]
-            out[(*site, 2 - colour)] = diagonal[site]
+            out[(*site, 1)] = fill(k["cross"])
+            out[(*site, 2 - colour)] = fill(k["diagonal"])
     return out
+
+
+def table(function):
+    """function(x) for x in 0..1, tabulated; powers are slow on big images."""
+    return function(np.linspace(0, 1, 65536)).astype(np.float32)
+
+
+def lookup(table, x):
+    return table[(np.clip(x, 0, 1) * 65535 + 0.5).astype(np.uint16)]
+
+
+def to_linear(v):
+    return np.where(v <= 0.04045, v / 12.92, ((v + 0.055) / 1.055) ** 2.4)
+
+
+def from_linear(v):
+    return np.where(v <= 0.0031308, v * 12.92, 1.055 * v ** (1 / 2.4) - 0.055)
 
 
 def camera_colour(rgb, args):
@@ -191,12 +218,17 @@ def camera_colour(rgb, args):
     to_camera = np.linalg.inv(ccm).T.astype(np.float32)
     from_camera = ccm.T.astype(np.float32)
 
-    v = rgb / 255
-    linear = np.where(v <= 0.04045, v / 12.92, ((v + 0.055) / 1.055) ** 2.4)
-    raw = mosaic(linear @ to_camera, args.bayer)
-    linear = np.clip(demosaic(raw, args.bayer, args.demosaic) @ from_camera, 0, 1)
-    v = np.where(linear <= 0.0031308, linear * 12.92, 1.055 * linear ** (1 / 2.4) - 0.055)
-    return (rgb + args.camera * (v * 255 - rgb)).astype(np.float32)
+    decode, encode = table(to_linear), table(from_linear)
+    raw = np.empty(rgb.shape[:2], np.float32)
+    for rows in strips(*raw.shape):
+        raw[rows] = mosaic(lookup(decode, rgb[rows] / 255) @ to_camera, args.bayer)
+    raw = np.pad(raw, 2, mode="reflect")             # reflect keeps Bayer order
+    out = np.empty_like(rgb)
+    for rows in strips(*rgb.shape[:2]):
+        part = raw[rows.start:rows.stop + 4]
+        v = lookup(encode, demosaic(part, args.bayer, args.demosaic) @ from_camera)
+        out[rows] = rgb[rows] + args.camera * (v * 255 - rgb[rows])
+    return out
 
 
 # ---------------------------------------------------------------- structure
@@ -247,7 +279,10 @@ def rotate_channels(rgb, degrees):
     k = np.array([[0, -1, 1], [1, 0, -1], [-1, 1, 0]]) / np.sqrt(3)      # Rodrigues
     rotation = np.eye(3) + np.sin(angle) * k + (1 - np.cos(angle)) * k @ k
     matrix = (rotation @ stretch).astype(np.float32)
-    return (rgb - mean) @ matrix.T + mean
+    out = np.empty_like(rgb)
+    for rows in strips(*rgb.shape[:2]):
+        out[rows] = (rgb[rows] - mean) @ matrix.T + mean
+    return out
 
 
 def remap_ranks(rgb, amount, rng, base):
@@ -284,12 +319,16 @@ def remap_ranks(rgb, amount, rng, base):
     fy, fx = (np.arange(h) + 0.5) / tile - 0.5, (np.arange(w) + 0.5) / tile - 0.5
     y0, x0 = np.floor(fy).astype(int), np.floor(fx).astype(int)
     wy, wx = (fy - y0).astype(np.float32)[:, None], (fx - x0).astype(np.float32)[None]
-    change = np.zeros_like(luma)
-    for dy, dx in np.ndindex(2, 2):
-        weight = (wy if dy else 1 - wy) * (wx if dx else 1 - wx)
-        yy = np.clip(y0 + dy, 0, rows - 1)[:, None]
-        change += weight * moves[yy, np.clip(x0 + dx, 0, cols - 1)[None], level]
-    return rgb + change[..., None] / scale
+    out = np.empty_like(rgb)
+    flat = moves.ravel()
+    for part in strips(h, w):
+        change = np.zeros_like(luma[part])
+        for dy, dx in np.ndindex(2, 2):
+            weight = (wy[part] if dy else 1 - wy[part]) * (wx if dx else 1 - wx)
+            yy, xx = np.clip(y0[part] + dy, 0, rows - 1)[:, None], np.clip(x0 + dx, 0, cols - 1)[None]
+            change += weight * flat[(yy * cols + xx) * 256 + level[part]]
+        out[part] = rgb[part] + change[..., None] / scale
+    return out
 
 
 def gradients(plane):
@@ -307,16 +346,26 @@ def shift_along_structure(rgb, amount, rng):
     if not amount:
         return rgb
     gx, gy = gradients(rgb @ LUMA)
-    gxx, gxy, gyy = (gaussian_blur(g, 2) for g in (gx * gx, gx * gy, gy * gy))
-    angle = 0.5 * np.arctan2(2 * gxy, gxx - gyy)
-    strength = np.hypot(gxx - gyy, 2 * gxy) / (gxx + gyy + 1)      # 1 on clean edges
-    wander = np.clip(grain_layer(gxx.shape, 4, rng) + grain_layer(gxx.shape, 3, rng), -2, 2) / 2
+    # Distances vary smoothly, so half size is enough to work them out.
+    full = gx.shape
+    half = [(n + 1) // 2 for n in full]
+    gxx, gxy, gyy = (gaussian_blur(resize(g, half), 1) for g in (gx * gx, gx * gy, gy * gy))
+    across, along = gxx - gyy, 2 * gxy
+    size = np.sqrt(across**2 + along**2)
+    strength = size / np.maximum(gxx + gyy + 1, 1)                 # 1 on clean edges
+    wander = np.clip(grain_layer(half, 3, rng) + grain_layer(half, 2, rng), -2, 2) / 2
     reach = amount * strength * wander
-    dx, dy = reach * np.cos(angle), reach * np.sin(angle)
+    # Half-angle formulas for the tensor's main direction.
+    cosine = np.where(size > 0, across / np.maximum(size, 1e-12), 1)
+    dx = resize(reach * np.sqrt(np.maximum(1 + cosine, 0) / 2), full)
+    dy = resize(reach * np.sqrt(np.maximum(1 - cosine, 0) / 2) * np.where(along < 0, -1, 1).astype(np.float32), full)
     out = np.empty_like(rgb)
-    for c in range(3):
-        gx, gy = gradients(rgb[..., c])
-        out[..., c] = rgb[..., c] + dx * gx + dy * gy    # first-order sub-pixel shift
+    padded = np.pad(rgb, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    for rows in strips(*full):
+        near = padded[rows.start:rows.stop + 2]
+        gx, gy = near[1:-1, 2:] - near[1:-1, :-2], near[2:, 1:-1] - near[:-2, 1:-1]
+        # First-order sub-pixel shift.
+        out[rows] = rgb[rows] + dx[rows][..., None] / 2 * gx + dy[rows][..., None] / 2 * gy
     return out
 
 
@@ -377,13 +426,17 @@ def layer_weights(args):
     return np.array(args.layers or [1] * (LAYERS + 1), np.float32)
 
 
-def change_structure(rgb, args):
-    """Run every structure step inside every layer, then recombine them."""
+def change_structure(rgb, args, step):
+    """Run every structure step inside every layer, then recombine them.
+
+    A generator that reports its progress; the image is its return value.
+    """
     if not (args.rotate or args.remap or args.shift or args.swap):
         return rgb
     seed = np.random.SeedSequence().entropy if args.seed is None else args.seed
     layers = split_layers(rgb)
     for n, weight in enumerate(layer_weights(args).tolist()):
+        yield step(f"Changing layer {n + 1} of {LAYERS + 1}")
         # Separate streams, so one slider doesn't reshuffle what the others did.
         rng = [np.random.default_rng([seed, n, step]) for step in range(4)]
         base = n == LAYERS
@@ -400,12 +453,16 @@ def change_structure(rgb, args):
 
 # ------------------------------------------------------------------- layers
 
-def strength_map(luma, mask, args):
-    """How strongly each pixel may change, given luma in 0..1."""
+def busyness(luma, mask):
+    """0 in flat areas, towards 1 at edges and texture, given luma in 0..1."""
     mean = gaussian_blur(luma, 2)
     contrast = np.sqrt(np.maximum(gaussian_blur(luma**2, 2) - mean**2, 0))
     texture = contrast / (contrast + 0.04)           # 0 when flat, towards 1 when busy
-    busy = np.maximum(texture, gaussian_blur(mask.astype(np.float32), 1.5))
+    return np.maximum(texture, gaussian_blur(mask.astype(np.float32), 1.5))
+
+
+def strength_map(luma, busy, args):
+    """How strongly each pixel may change."""
     gain = args.smooth + (args.edge - args.smooth) * busy
     # Fade out near pure black and white, where changes would clip.
     return gain * np.clip(np.minimum(luma, 1 - luma) * 255 / 16, 0, 1)
@@ -432,22 +489,41 @@ def layer_levels(args):
             * layer_weights(args)[:LAYERS, None])
 
 
-def add_layers(rgb, gain, args, rng, window):
-    """Combine all layers into the image. Also returns them inside `window`."""
+def add_layers(rgb, gain, args, seed, window, step, cache):
+    """Combine all layers into the image. Also returns them inside `window`.
+
+    A generator that reports its progress, like change_structure. The random
+    grain is kept in `cache`, since most settings only scale it.
+    """
     levels = layer_levels(args)
     out = rgb.copy()
     kept = np.zeros((LAYERS, 3, *gain[window].shape), np.float32)
     to_rgb_mix = [(1, 1, 1), (0, -0.344136, 1.772), (1.402, -0.714136, 0)]   # Y, Cb, Cr
     for c in range(3):
-        change = np.zeros_like(gain)
-        for octave in range(LAYERS):
-            if levels[octave, c]:
-                layer = grain_layer(gain.shape, octave, rng) * gain * float(levels[octave, c])
-                kept[octave, c] = layer[window]
-                change += layer
-        for channel, mix in enumerate(to_rgb_mix[c]):
-            if mix:
-                out[..., channel] += mix * change
+        yield step(f"Adding grain {c + 1} of 3")
+        size = float(np.sqrt(np.sum(levels[:, c] ** 2)))
+        if not size:
+            continue
+        mix = (levels[:, c] / size).round(6).tolist()
+        found = cache.get(f"grain {c}")
+        if found and found[0] == mix:
+            _, grain, parts = found
+        else:
+            cache.pop(f"grain {c}", None)
+            grain = np.zeros_like(gain)
+            parts = np.zeros((LAYERS, *kept.shape[2:]), np.float32)
+            for octave in range(LAYERS):
+                if mix[octave]:
+                    layer = grain_layer(gain.shape, octave, np.random.default_rng([seed, c, octave]))
+                    for rows in strips(*gain.shape):
+                        layer[rows] *= mix[octave]
+                        grain[rows] += layer[rows]
+                    parts[octave] = layer[window]
+            if gain.size <= KEEP:
+                cache[f"grain {c}"] = mix, grain, parts
+        kept[:, c] = parts * gain[window] * size
+        for rows in strips(*gain.shape):
+            out[rows] += (grain[rows] * gain[rows] * size)[..., None] * np.float32(to_rgb_mix[c])
     return out, kept
 
 
@@ -529,8 +605,8 @@ def moved(before, after):
             relative(before[2], after[2]), float(np.abs(before[3] - after[3]).mean())]
 
 
-def match_kurtosis(rgb, source, args, window, bands=3):
-    """Reshape the finest layers so their kurtosis matches the original's.
+def match_kurtosis(rgb, wanted, args, window):
+    """Reshape the finest layers until they have the `wanted` kurtosis.
 
     Every value x becomes sign(x) * |x|**p, rescaled to the same RMS. A power
     above 1 sharpens strong detail against weak detail and raises kurtosis.
@@ -539,36 +615,49 @@ def match_kurtosis(rgb, source, args, window, bands=3):
         return rgb
     luma = rgb @ LUMA
     layers = split_layers(luma)
-    wanted = [kurtosis(band) for band in split_layers(np.asarray(source, np.float32) @ LUMA)[:bands]]
-    samples = [band.ravel()[::max(1, band.size // 1_000_000)] for band in layers[:bands]]
+    bands = len(wanted)
+    usable = [k is not None and kurtosis(x) is not None for k, x in zip(wanted, layers)]
 
-    def reshape(x, power):
-        y = np.sign(x) * np.abs(x) ** power
-        return y * np.sqrt(np.mean(x**2) / max(np.mean(y**2), 1e-12))
+    # A histogram of log|x| gives the kurtosis for any power without redoing
+    # the pixels: the n-th moment of |x|**p is the mean of exp(n * p * log|x|).
+    histograms = []
+    for band in layers[:bands]:
+        x = np.abs(band.ravel()[::max(1, band.size // 1_000_000)])
+        count, edges = np.histogram(np.log(x[x > 1e-3]), bins=2000, range=(-7, 7))
+        histograms.append((count / x.size, (edges[1:] + edges[:-1]) / 2))
 
-    def solve(x, target):
+    def solve(n, target):
+        share, log_x = histograms[n]
+        moment = lambda k: (share * np.exp(k * log_x)).sum()
         low, high = 0.7, 1.5
-        for _ in range(14):
-            middle = (low + high) / 2
-            low, high = (middle, high) if kurtosis(reshape(x, middle)) < target else (low, middle)
+        for _ in range(20):
+            p = (low + high) / 2
+            low, high = (p, high) if moment(4 * p) / moment(2 * p) ** 2 < target else (low, p)
         return 1 + args.kurtosis * ((low + high) / 2 - 1)
 
-    def apply(powers):
-        new = [reshape(band, p) if p != 1 else band for band, p in zip(layers, powers)]
+    def reshape(x, power):
+        if power == 1:
+            return x
+        powers = table(lambda t: (256 * t) ** power)
+        y = np.empty_like(x)
+        for rows in strips(*x.shape):
+            y[rows] = np.copysign(lookup(powers, np.abs(x[rows]) / 256), x[rows])
+        return y * np.sqrt(np.mean(x**2) / max(np.mean(y**2), 1e-12))
+
+    def apply(rgb, luma, layers, powers):
+        new = [reshape(band, p) for band, p in zip(layers, powers)]
         return rgb + (join_layers(new + layers[bands:]) - luma)[..., None]
 
-    usable = [k is not None and kurtosis(x) is not None for k, x in zip(wanted, samples)]
-    powers = [solve(x, k) if ok else 1 for x, k, ok in zip(samples, wanted, usable)]
-    out = apply(powers)
+    powers = [solve(n, wanted[n]) if usable[n] else 1 for n in range(bands)]
     # Saving as JPEG shifts kurtosis a little, so aim off by that much.
-    part = out[window]
+    part = apply(rgb[window], luma[window], split_layers(luma[window]), powers)
     saved = resave(to_uint8(part), *[args.quality] * args.settle).astype(np.float32)
     before, after = (split_layers(x @ LUMA)[:bands] for x in (part, saved))
     for n in range(bands):
         a, b = kurtosis(before[n]), kurtosis(after[n])
         if usable[n] and a and b:
-            powers[n] = solve(samples[n], wanted[n] * np.clip(a / b, 0.7, 1.4))
-    return apply(powers)
+            powers[n] = solve(n, wanted[n] * np.clip(a / b, 0.7, 1.4))
+    return apply(rgb, luma, layers, powers)
 
 
 def structure_change(original, out, args):
@@ -634,8 +723,8 @@ def resample(img, scale):
     return img.resize(small, Image.Resampling.LANCZOS).resize(img.size, Image.Resampling.LANCZOS)
 
 
-def prepare(path, args):
-    """Everything before the grain. Returns (original, base image, save options)."""
+def read_source(path):
+    """Returns (RGB image, options for saving it as JPEG)."""
     with open_image(path) as src:
         src = ImageOps.exif_transpose(src)           # honour camera rotation
         opts = {}
@@ -644,40 +733,79 @@ def prepare(path, args):
         exif = src.info.get("exif")
         if exif and len(exif) < 65000:               # JPEG's limit for EXIF
             opts["exif"] = exif
-        source = to_rgb(src)
-    base = camera_colour(np.asarray(resample(source, args.resample), np.float32), args)
-    return source, change_structure(base, args), opts
+        return to_rgb(src), opts
 
 
-def filter_file(path, args, cache=None):
-    """Filter one file. Returns (output path, stats).
+# Every step in order, with its rough share of the running time.
+READ = [("Reading the image", 2)]
+PREPARE = [("Resampling", 8), ("Simulating the camera", 28)] + [
+    (f"Changing layer {n + 1} of {LAYERS + 1}", share) for n, share in enumerate((35, 8, 2, 1, 1, 7))]
+FINISH = [("Finding edges", 25), ("Adding grain 1 of 3", 16), ("Adding grain 2 of 3", 16), ("Adding grain 3 of 3", 16),
+          ("Matching kurtosis", 17), ("Saving the JPG", 9), ("Measuring the result", 22)]
 
-    Pass the same dict as `cache` to reuse the slow first half between calls
-    that only change the grain.
+
+def filter_steps(path, args, cache=None):
+    """Filter one file. Yields (share done, step name) as each step starts.
+
+    A generator, so a caller can show progress or stop early. Its return value
+    is (output path, stats). Pass the same dict as `cache` to reuse the slow
+    first half between calls that only change the grain.
     """
     cache = {} if cache is None else cache
     key = (str(path), args.seed, args.resample, args.demosaic, args.bayer, args.camera,
            args.ccm_strength, str(args.ccm), args.rotate, args.remap, args.shift, args.swap,
            str(args.layers))
-    if cache.get("key") != key:
+    new_file, new_base = cache.get("path") != str(path), cache.get("key") != key
+    edges = (key, args.sigma, args.edge_percent)
+    new_edges = cache.get("edges") != edges
+    ready = {"Finding edges"} if not new_edges else set()
+    ready |= {f"Adding grain {c + 1} of 3" for c in range(3) if f"grain {c}" in cache and not new_file}
+    plan = READ * new_file + PREPARE * new_base + [(name, 4 if name in ready else share) for name, share in FINISH]
+    names, shares = zip(*plan)
+    starts = np.cumsum((0, *shares)) / sum(shares)
+
+    def step(name):
+        return float(starts[names.index(name)]), name
+
+    if new_file:
         cache.clear()
-        cache["value"] = prepare(path, args)
+        yield step("Reading the image")
+        cache["source"] = read_source(path)
+        cache["path"] = str(path)
+    source, opts = cache["source"]
+    if new_base:
+        for name in ("key", "base", "edges", "busy"):    # frees memory
+            cache.pop(name, None)
+        yield step("Resampling")
+        base = np.asarray(resample(source, args.resample), np.float32)
+        yield step("Simulating the camera")
+        base = camera_colour(base, args)
+        cache["base"] = yield from change_structure(base, args, step)
         cache["key"] = key
-    source, base, opts = cache["value"]
-    rng = np.random.default_rng(None if args.seed is None else args.seed + 1)
-
+    base = cache["base"]
     luma = base @ LUMA / 255
-    gain = strength_map(luma, edge_mask(luma, args.sigma, args.edge_percent), args)
-    window = centre_window(gain.shape)
-    out, layers = add_layers(base, gain, args, rng, window)
-    out = to_uint8(match_kurtosis(out, source, args, window))
+    seed = np.random.SeedSequence().entropy if args.seed is None else args.seed + 1
 
+    yield step("Finding edges")
+    if new_edges:
+        cache["busy"] = busyness(luma, edge_mask(luma, args.sigma, args.edge_percent))
+        cache["edges"] = edges
+    gain = strength_map(luma, cache["busy"], args)
+    window = centre_window(gain.shape)
+    out, layers = yield from add_layers(base, gain, args, seed, window, step, cache)
+    yield step("Matching kurtosis")
+    if "wanted" not in cache:
+        cache["wanted"] = [kurtosis(band) for band in split_layers(np.asarray(source, np.float32) @ LUMA)[:3]]
+    out = to_uint8(match_kurtosis(out, cache["wanted"], args, window))
+
+    yield step("Saving the JPG")
     out = resave(out, *[args.quality] * (args.settle - 1))
     buf = io.BytesIO()
     Image.fromarray(out).save(buf, "JPEG", quality=args.quality, subsampling=2, **opts)
     saved = path.with_name(f"{path.stem}_FILTER.jpg")
     saved.write_bytes(buf.getvalue())
 
+    yield step("Measuring the result")
     final = np.asarray(Image.open(buf).convert("RGB"))[window]
     original = np.asarray(source)[window]
     overall, table = survival(to_uint8(base[window]), final, layers, args)
@@ -714,6 +842,24 @@ def filter_file(path, args, cache=None):
         Image.fromarray(stats["map"]).save(mask_path)
         print(f"  strength map -> {mask_path}")
     return saved, stats
+
+
+def filter_file(path, args, cache=None, report=lambda done, name: None):
+    """Run filter_steps to the end. Returns (output path, stats)."""
+    steps = filter_steps(path, args, cache)
+    while True:
+        try:
+            report(*next(steps))
+        except StopIteration as end:
+            return end.value
+
+
+def show_progress(done, name):
+    """Progress bar on the terminal, wiped again by the next line of output."""
+    width = 24
+    bar = "#" * round(done * width)
+    line = f"  [{bar:<{width}}] {done:4.0%}  {name}"[:shutil.get_terminal_size().columns - 1]
+    print(f"\r\033[K{line}", end="\r\033[K" if name == "Measuring the result" else "", file=sys.stderr, flush=True)
 
 
 def main():
@@ -786,9 +932,10 @@ def main():
         p.error("--layers must be between 0 and 4")
 
     failed = False
+    report = show_progress if sys.stderr.isatty() else lambda done, name: None
     for path in args.images:
         try:
-            filter_file(path, args)
+            filter_file(path, args, report=report)
         except ImportError as e:
             failed = True
             print(f"{path}: needs an extra package: pip install {e.name}", file=sys.stderr)

@@ -7,7 +7,7 @@
 <meta name="description" content="Hide tiny changes in every frequency layer of an image, in your browser.">
 <meta name="theme-color" content="#15121d">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M2 4h12M2 8h8M2 12h4' stroke='%23a78bfa' stroke-width='2.5'/></svg>">
-<link rel="stylesheet" href="style.css?v=9">
+<link rel="stylesheet" href="style.css?v=13">
 </head>
 <body>
 <header id="bar">
@@ -35,6 +35,11 @@
         <label id="gain-label">×<input type="range" id="gain" min="1" max="40" value="10" aria-label="Difference amplification"><output id="gain-out" for="gain">10</output></label>
         <select id="lut" aria-label="Difference colours"><option value="violet">Violet</option><option value="fire">Fire</option><option value="signed">Signed RGB</option></select>
       </figcaption><canvas id="c-third" tabindex="0" aria-label="Difference between original and filtered"></canvas></figure>
+    <div id="veil" hidden>
+      <strong id="veil-step"></strong>
+      <div id="progress" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100"></div>
+      <span id="veil-time"></span>
+    </div>
     <label id="drop" for="file"><strong>Open an image</strong><span>Choose, drop or paste one. It stays on your device.</span></label>
   </div>
 
@@ -168,6 +173,6 @@
   <span id="probe"></span>
   <span id="info"></span>
 </footer>
-<script type="module" src="app.js?v=9"></script>
+<script type="module" src="app.js?v=13"></script>
 </body>
 </html>

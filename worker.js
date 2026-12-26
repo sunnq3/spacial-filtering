@@ -38,16 +38,16 @@ def jpeg(pixels):
 cache = {}
 
 def run(name, data, options, want_source):
-    if want_source:
-        cache.clear()                       # a new image
+    """Yields (share done, step name), then returns everything the page shows."""
     shutil.rmtree(WORK, ignore_errors=True)
-    WORK.mkdir()
-    path = WORK / name
+    folder = WORK / str(options["seed"])    # one per image, so the cache can tell them apart
+    folder.mkdir(parents=True)
+    path = folder / name
     path.write_bytes(data.to_bytes())
-    args = argparse.Namespace(**options.to_py(), ccm=None, bayer="RGGB", save_mask=False, verbose=False)
+    args = argparse.Namespace(**options, ccm=None, bayer="RGGB", save_mask=False, verbose=False)
     try:
         source = preview(path) if want_source else None
-        saved, stats = edge_noise.filter_file(path, args, cache)
+        saved, stats = yield from edge_noise.filter_steps(path, args, cache)
         return (saved.name, saved.read_bytes(), source, jpeg(stats["map"]),
                 stats["survival"], stats["layers"], stats["similarity"], stats["structure"],
                 stats["layer_change"], stats["ela"], stats["kurtosis"])
@@ -55,7 +55,10 @@ def run(name, data, options, want_source):
         shutil.rmtree(WORK, ignore_errors=True)
 `;
 
+const loading = (done, step) => postMessage({ type: "progress", id: 0, done, step });
+
 const ready = (async () => {
+  loading(0, "Downloading Python");
   const [runtime, script] = await Promise.all([
     loadPyodide(),
     fetch(new URL("edge_noise.py" + self.location.search, import.meta.url)).then((r) => {
@@ -64,7 +67,9 @@ const ready = (async () => {
     }),
   ]);
   py = runtime;
+  loading(0.5, "Downloading the image libraries");
   await py.loadPackage(["numpy", "pillow"]);
+  loading(0.9, "Starting up");
   py.FS.mkdirTree("/app");
   py.FS.writeFile("/app/edge_noise.py", script);
   py.runPython(BRIDGE);
@@ -76,25 +81,55 @@ ready.then(
 );
 
 // Python's last traceback line is the useful part.
-const reason = (e) => String(e.message).trim().split("\n").pop().replace(/^[\w.]+: /, "").replaceAll("/work/", "");
+const reason = (e) => String(e.message).trim().split("\n").pop().replace(/^[\w.]+: /, "").replace(/\/work\/\d+\//g, "");
 
-onmessage = async ({ data: job }) => {
+// Python pauses between steps. That lets progress out, and lets a newer job in,
+// which makes the running one stop there.
+const pause = () => new Promise((resume) => {
+  const { port1, port2 } = new MessageChannel();
+  port1.onmessage = () => { port1.close(); resume(); };
+  port2.postMessage(0);
+});
+
+let newest = 0, queue = Promise.resolve();
+onmessage = ({ data: job }) => {
+  newest = job.id;
+  queue = queue.then(() => handle(job));
+};
+
+async function handle(job) {
+  let steps, options;
   try {
     await ready;
+    if (job.id !== newest) return;
     if (HEIF.test(job.name) && !heifReady) {
+      postMessage({ type: "progress", id: job.id, done: 0, step: "Downloading the HEIC reader" });
       await py.loadPackage("pillow-heif");
       py.runPython("importlib.reload(edge_noise)");
       heifReady = true;
     }
+    options = py.toPy(job.options);
     const run = py.globals.get("run");
-    const result = run(job.name, new Uint8Array(job.bytes), job.options, job.wantSource);
-    const [name, output, source, map, survival, layers, similarity, structure, layerChange, ela, kurtosis] =
-      result.toJs({ create_pyproxies: false });
-    result.destroy();
+    steps = run(job.name, new Uint8Array(job.bytes), options, job.wantSource);
     run.destroy();
+    let next;
+    while (!(next = steps.next()).done) {
+      const [done, step] = next.value.toJs();
+      next.value.destroy();
+      postMessage({ type: "progress", id: job.id, done, step });
+      await pause();
+      if (job.id !== newest) return;
+    }
+    const [name, output, source, map, survival, layers, similarity, structure, layerChange, ela, kurtosis] =
+      next.value.toJs({ create_pyproxies: false });
+    next.value.destroy();
     postMessage({ type: "done", id: job.id, name, output, source, map,
       survival, layers, similarity, structure, layerChange, ela, kurtosis, quality: job.options.test_quality });
   } catch (e) {
     postMessage({ type: "error", id: job.id, message: reason(e) });
+  } finally {
+    steps?.return();                         // runs Python's cleanup
+    steps?.destroy();
+    options?.destroy();
   }
-};
+}

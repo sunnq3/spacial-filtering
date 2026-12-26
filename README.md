@@ -27,6 +27,9 @@ https://sunnq3.github.io/spacial-filtering/
 The page runs `edge_noise.py` itself through Pyodide, so images never leave the
 device. Camera RAW is command line only, and so is JPEG 2000 in most browsers.
 
+A progress bar shows the current step and the time left. Changing a setting stops the
+running job and starts again from the last step that is still valid.
+
 The original, filtered and difference windows zoom and pan together: scroll to zoom,
 drag to pan, `0` to fit. The interface font is IBM Plex (SIL Open Font License).
 

@@ -33,11 +33,12 @@ function labels() {
 
 // -------------------------------------------------------------- worker
 
-const worker = new Worker("worker.js?v=9", { type: "module" });
+const worker = new Worker("worker.js?v=13", { type: "module" });
+let engine = null;                // how far loading the engine has come
 let image = null;                 // { name, bytes, seed, decoded }
 let last = null;                  // previous scores, to show what a slider did
 let sourceBlob = null, saveUrl = null;
-let ready = false, dead = false, busy = false, queued = false;
+let ready = false, dead = false, busy = false;
 let jobId = 0, loadId = 0, timer, started = 0;
 
 function say(text, kind = "") {
@@ -45,18 +46,53 @@ function say(text, kind = "") {
   $("status").className = kind;
 }
 
+// ------------------------------------------------------------ progress
+
+let stage = null;                 // { done, step, since } as last reported
+
+function showProgress() {
+  const { done, step, since } = stage, now = performance.now();
+  const seconds = (now - since) / 1000;
+  $("progress").style.setProperty("--done", done);
+  $("progress").setAttribute("aria-valuenow", Math.round(done * 100));
+  $("veil").hidden = !stage.loading && seconds < 0.4;       // no flash on small images
+  $("veil-step").textContent = step;
+  let time = "";
+  if (stage.loading) time = "First visit only; your browser keeps it";
+  else if (seconds > 1 && done > 0.05) {
+    // Time so far, scaled by the share of work it covered.
+    const left = ((stage.at - since) / 1000) * (1 - done) / done - (now - stage.at) / 1000;
+    time = left > 1 ? `About ${Math.ceil(left)} s left` : "Almost done";
+  }
+  $("veil-time").textContent = time;
+  say(stage.loading ? step : `${Math.round(done * 100)}%  ${step}  ${seconds.toFixed(0)} s`, "busy");
+}
+
+function progress(done, step, loading = false) {
+  const now = performance.now();
+  stage = { done, step, loading, at: now, since: started || now };
+  showProgress();
+}
+
+function endProgress() {
+  stage = null;
+  $("veil").hidden = true;
+}
+setInterval(() => { if (stage) showProgress(); }, 250);
+
 function disableSave() {
   $("save").removeAttribute("href");
 }
 
-// One job runs at a time; changes made meanwhile collapse into one rerun.
+// A new job makes the worker drop the one it is on.
 function run() {
   if (!image || dead) return;
   disableSave();
-  if (busy) { queued = true; return; }
   busy = true;
-  started = performance.now();
-  say(ready ? "Filtering…" : "Loading the image engine…", "busy");
+  if (ready) {
+    started = performance.now();
+    progress(0, "Starting");
+  } else if (engine) progress(engine.done, engine.step, true);
   const options = { seed: image.seed, demosaic: $("demosaic").value, layers: layerIds.map((id) => +$(id).value) };
   for (const id in FORMAT) options[id] = $(id).value / (PERCENT.has(id) ? 100 : 1);
   worker.postMessage({ id: ++jobId, name: image.name, bytes: image.bytes, wantSource: !image.loaded, options });
@@ -65,16 +101,27 @@ function run() {
 worker.onmessage = async ({ data: m }) => {
   if (m.type === "ready") {
     ready = true;
-    say(busy ? "Filtering…" : "Ready", busy ? "busy" : "");
+    started = performance.now();
+    if (busy) progress(0, "Starting");
+    else { endProgress(); say("Ready"); }
+    return;
+  }
+  if (m.type === "progress" && !m.id) {
+    if (image) progress(m.done, m.step, true);
+    else say(m.step, "busy");
+    engine = m;
     return;
   }
   if (m.type === "fatal") {
     dead = true;
+    endProgress();
     say(`The image engine didn't load (${m.message}). Check your connection and reload the page.`, "bad");
     return;
   }
+  if (m.id !== jobId) return;               // from a job that was replaced
+  if (m.type === "progress") { progress(m.done, m.step); return; }
   busy = false;
-  if (queued) { queued = false; run(); return; }
+  endProgress();
   if (m.type === "error") { retryDecoded(m.message); return; }
 
   const current = image;
@@ -102,6 +149,7 @@ worker.onmessage = async ({ data: m }) => {
 };
 worker.onerror = () => {
   dead = true;
+  endProgress();
   say("The image engine didn't load. Check your connection and reload the page.", "bad");
 };
 
