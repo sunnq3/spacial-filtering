@@ -9,10 +9,10 @@ const MAX_VIEW = 12e6;            // pixels kept for display; the saved file is 
 
 // Every setting and the unit after its number box. Defaults are the values in the page.
 const UNITS = {
-  tones: "levels", scales: "%", channels: "%", warp: "px", jitter: "%",
+  tones: "×", scales: "×", channels: "×", warp: "px", jitter: "%",
   prnu: "%", size: "", edge: "×", smooth: "×", sharpness: "%", quality: "", test_quality: "",
 };
-const PERCENT = new Set(["scales", "channels", "jitter", "sharpness"]);
+const PERCENT = new Set(["jitter", "sharpness"]);
 const layerIds = Array.from({ length: LAYERS - 1 }, (_, i) => `layer${i}`);
 const settings = [...Object.keys(UNITS), ...layerIds];
 let timer;
@@ -101,7 +101,7 @@ for (const panel of document.querySelectorAll(".panel")) {
 
 // -------------------------------------------------------------- worker
 
-const worker = new Worker("worker.js?v=21", { type: "module" });
+const worker = new Worker("worker.js?v=22", { type: "module" });
 let engine = null;                // how far loading the engine has come
 let image = null;                 // { name, bytes, seed, decoded }
 let last = null;                  // previous scores, to show what a slider did

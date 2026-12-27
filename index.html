@@ -7,7 +7,7 @@
 <meta name="description" content="Split a photo into red, green and blue, change each on its own and merge them, in your browser.">
 <meta name="theme-color" content="#15121d">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M2 4h12M2 8h8M2 12h4' stroke='%23a78bfa' stroke-width='2.5'/></svg>">
-<link rel="stylesheet" href="style.css?v=21">
+<link rel="stylesheet" href="style.css?v=22">
 </head>
 <body>
 <header id="bar">
@@ -103,22 +103,22 @@
       <h2>Whole-image statistics</h2>
       <div class="ctls">
         <div class="ctl"><label for="tones">Global tones</label>
-          <input type="range" id="tones" min="0" max="8" step="0.5" value="2" aria-describedby="tones-hint">
-          <small id="tones-hint">Reshapes the overall tone distribution. Brightness and contrast stay the same. High values shift skin and skies.</small></div>
+          <input type="range" id="tones" min="0" max="8" step="0.1" value="3.8" aria-describedby="tones-hint">
+          <small id="tones-hint">Reshapes the overall tone distribution; brightness and contrast stay the same. 1× is what an ordinary JPEG 75 save does to this photo.</small></div>
         <div class="ctl"><label for="scales">Across scales</label>
-          <input type="range" id="scales" min="0" max="60" step="5" value="15" aria-describedby="scales-hint">
-          <small id="scales-hint">Changes how strongly coarse detail predicts fine detail in the same place. High values look patchy.</small></div>
+          <input type="range" id="scales" min="0" max="8" step="0.1" value="3.5" aria-describedby="scales-hint">
+          <small id="scales-hint">Changes how strongly coarse detail predicts fine detail in the same place. Capped where it would show, so some photos stay well below the target.</small></div>
         <div class="ctl"><label for="channels">Between channels</label>
-          <input type="range" id="channels" min="0" max="60" step="5" value="20" aria-describedby="channels-hint">
-          <small id="channels-hint">Changes how closely red, green and blue move together in every layer. High values tint edges.</small></div>
+          <input type="range" id="channels" min="0" max="8" step="0.1" value="4.2" aria-describedby="channels-hint">
+          <small id="channels-hint">Changes how closely red, green and blue move together from 8 px up. High values tint pale areas.</small></div>
       </div>
     </section>
     <section class="panel">
       <h2>Local changes</h2>
       <div class="ctls">
         <div class="ctl"><label for="warp">Warp</label>
-          <input type="range" id="warp" min="0" max="2" step="0.1" value="0.4" aria-describedby="warp-hint">
-          <small id="warp-hint">Moves everything along a smooth, uneven field. Adds the most lasting change. Higher bends shapes further.</small></div>
+          <input type="range" id="warp" min="0" max="2" step="0.1" value="0.6" aria-describedby="warp-hint">
+          <small id="warp-hint">Moves everything along a smooth, uneven field. This is the upper limit: each photo gets as much as stays less visible than a half-pixel shift.</small></div>
         <div class="ctl"><label for="jitter">Mid-band jitter</label>
           <input type="range" id="jitter" min="0" max="100" step="5" value="25" aria-describedby="jitter-hint">
           <small id="jitter-hint">Makes each channel’s existing texture stronger or weaker, block by block. High values look uneven.</small></div>
@@ -129,15 +129,15 @@
       <div class="ctls">
         <div class="ctl"><label for="prnu">Strength</label>
           <input type="range" id="prnu" min="0" max="5" step="0.1" value="1" aria-describedby="prnu-hint">
-          <small id="prnu-hint">Every channel is multiplied by its own pattern, in percent of its brightness.</small></div>
+          <small id="prnu-hint">Every channel is multiplied by its own pattern, in percent of its brightness. Reduced where smooth areas would show grain.</small></div>
         <div class="ctl"><label for="size">Fine or coarse</label>
-          <input type="range" id="size" min="-1" max="1" step="0.1" value="-0.5" aria-describedby="size-hint">
+          <input type="range" id="size" min="-1" max="1" step="0.1" value="1" aria-describedby="size-hint">
           <small id="size-hint">Coarse survives JPEG and shrinking better, but shows as colour blotches in pale areas.</small></div>
         <div class="ctl"><label for="edge">Edges and texture</label>
-          <input type="range" id="edge" min="0" max="5" step="0.25" value="1.5" aria-describedby="edge-hint">
+          <input type="range" id="edge" min="0" max="5" step="0.25" value="3" aria-describedby="edge-hint">
           <small id="edge-hint">Higher puts more noise where detail hides it.</small></div>
         <div class="ctl"><label for="smooth">Smooth areas</label>
-          <input type="range" id="smooth" min="0" max="5" step="0.1" value="0.6" aria-describedby="smooth-hint">
+          <input type="range" id="smooth" min="0" max="5" step="0.1" value="0.2" aria-describedby="smooth-hint">
           <small id="smooth-hint">Higher shows first in skies and walls. 0 leaves them alone.</small></div>
       </div>
     </section>
@@ -149,7 +149,7 @@
           <small id="sharpness-hint">100% copies the original’s sharpness at every detail size. Higher is crisper, lower is softer.</small></div>
         <div class="ctl"><label for="quality">Saved JPG quality</label>
           <input type="range" id="quality" min="75" max="98" step="1" value="95" aria-describedby="quality-hint">
-          <small id="quality-hint">High values keep the photo’s own fine grain. ELA is lowest when a tool tests at this same quality.</small></div>
+          <small id="quality-hint">The upper limit. It is lowered where error level analysis would otherwise read higher than for the original.</small></div>
         <div class="ctl"><label for="test_quality">Test at JPEG quality</label>
           <input type="range" id="test_quality" min="30" max="95" step="5" value="75" aria-describedby="test_quality-hint">
           <small id="test_quality-hint">Doesn’t change the image, only the first score. Lower is harsher.</small></div>
@@ -162,6 +162,6 @@
   <span id="probe"></span>
   <span id="info"></span>
 </footer>
-<script type="module" src="app.js?v=21"></script>
+<script type="module" src="app.js?v=22"></script>
 </body>
 </html>

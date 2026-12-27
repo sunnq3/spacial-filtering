@@ -23,9 +23,13 @@ Except for step 3, every channel is treated as a greyscale image by itself:
 6. The kurtosis of its three finest layers and the strength of its detail at 24
    sizes, both measured before any change, are put back.
 
-After merging, the JPG is saved twice at quality 95, which keeps the photo's own grain
-and lets it settle, so error level analysis (ELA) at that quality stays low. The result
-is then re-saved at lower quality, and shrunk to half size and back, to measure how
+Before the real run, five trial versions of the centre are built, saved and measured.
+They set how strong each change may be in this photo: as strong as possible, aiming for a
+result that is closer to the original than the same photo moved by half a pixel, grain in
+smooth areas under the visible limit, and error level analysis (ELA) that reads no
+higher than for the original. The JPG keeps full colour resolution.
+
+The result is then re-saved at lower quality, and shrunk to half size and back, to measure how
 much of each layer's change is still there in every channel.
 
 ## Browser
@@ -55,14 +59,24 @@ To run it locally: `python -m http.server`, then open http://localhost:8000
     pip install pillow numpy
     python edge_noise.py photo.png --verbose
 
-- `--warp 0.4` is the average movement in pixels
+- `--warp 0.6` is the largest average movement in pixels; less is used where it would show
 - `--jitter 0.25` is the random change of the singular values in the middle layers
-- `--tones 2` moves the global tone distribution, in levels
-- `--scales 0.15` and `--channels 0.2` change the links between detail sizes and between
-  the colour channels
+- `--tones 3.8`, `--scales 3.5` and `--channels 4.2` change the tone distribution and the
+  links between detail sizes and between the colour channels, in times what an ordinary
+  JPEG save at quality 75 does to the same photo
 - `--prnu 1` is the sensor noise in percent of the brightness; `--size` runs from -1
-  (fine) to 1 (coarse), and `--edge 1.5` and `--smooth 0.6` set where it goes
+  (fine) to 1 (coarse), and `--edge 3` and `--smooth 0.2` set where it goes
 - `--layers 1 1 1 1 1` scales jitter and noise per layer, fine to coarse
 - `--sharpness 1` keeps the original's detail strength
-- `--quality 95` is the output file's JPEG quality, `--test-quality 75` the one used
+- `--quality 95` is the highest JPEG quality of the output file, `--test-quality 75` the one used
   to measure what is left
+
+## Tests
+
+[tests/REQUIREMENTS.md](tests/REQUIREMENTS.md) lists what is measured, the formulas and
+the limits.
+
+    pip install pytest scipy scikit-image
+    tests/get_photos.sh                 # 24 Kodak photos
+    python -m pytest tests/test_formulas.py
+    python tests/photos.py              # 24 photos x 5 seeds, prints the worst case

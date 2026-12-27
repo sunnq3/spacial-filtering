@@ -56,6 +56,12 @@ def test_D2_warp_moves_by_the_requested_amount(seed, amount):
     assert max(np.abs(d).max() for d in moved) < 4 * amount
 
 
+def test_D2_warp_keeps_the_brightness_of_8_bit_images():
+    grey = np.uint8(natural())
+    out = e.warp(Image.fromarray(grey), e.warp_mesh(SHAPE[::-1], 0.4, np.random.default_rng(1)))
+    assert abs(out.mean() - grey.mean()) < 0.05
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_D3_jitter_changes_by_the_requested_share(seed):
     layer = np.random.default_rng(50 + seed).standard_normal(SHAPE).astype(np.float32) * 2
@@ -86,23 +92,33 @@ def test_D4_tone_curve(seed, amount):
     assert np.diff(out.ravel()[order]).min() > -0.01
 
 
+def test_D4_tone_curve_takes_values_outside_the_range():
+    # Warping with a bicubic filter overshoots at clipped edges.
+    grey = natural()
+    grey[:200] = 262
+    grey[-20:] = -6
+    assert np.isfinite(e.tone_curve([grey] * 3, 2, np.random.default_rng(1))[0]).all()
+
+
 @pytest.mark.parametrize("seed", SEEDS)
-def test_D5_scale_links(seed):
+@pytest.mark.parametrize("gain", (0.3, -0.3))
+def test_D5_scale_links(seed, gain):
     planes = colour(seed)
     # Real texture comes in patches; without them there is no link to change.
     patches = np.exp(gaussian_filter(np.random.default_rng(seed).standard_normal(SHAPE), 24) * 40)
     before = [e.split_layers(128 + (p - 128) * np.clip(patches, 0.1, 3)) for p in planes]
     after = [list(c) for c in before]
-    e.relink_scales(after, 0.3, np.random.default_rng(seed))
-    first = np.random.default_rng(seed).integers(2)
+    e.relink_scales(after, gain)
     links = lambda layers, n: np.corrcoef(
         e.local_energy([c[n] for c in layers]).ravel(),
         e.resize(e.local_energy([c[n + 1] for c in before]), before[0][n].shape).ravel())[0, 1]
     for n in range(e.LAYERS - 1):
         for a, b in zip(before, after):
             assert rms(b[n]) == pytest.approx(rms(a[n]), rel=0.01)
-        up = (n + first) % 2 == 1
-        assert (links(after, n) > links(before, n)) == up
+        if e.RESCALE[n]:
+            assert (links(after, n) > links(before, n)) == (gain > 0)
+        else:
+            assert links(after, n) == pytest.approx(links(before, n), abs=1e-4)
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -112,10 +128,10 @@ def test_D6_channel_links(seed):
     e.relink_channels(after, 0.2, np.random.default_rng(seed))
     # Follow the documented recipe with the same random numbers.
     rng = np.random.default_rng(seed)
-    start, pick = rng.integers(2), np.triu_indices(3, 1)
+    pick = np.triu_indices(3, 1)
     for n in range(e.LAYERS + 1):
         a, b = (np.stack([c[n].ravel() for c in x]).astype(float) for x in (before, after))
-        shift = (1 if (n + start) % 2 else -1) * rng.uniform(0.6, 1.4, (3, 3)) * 0.2 * e.RELINK[n]
+        shift = rng.uniform(0.6, 1.4, (3, 3)) * 0.2 * e.RELINK[n]
         target = np.tanh(np.arctanh(np.corrcoef(a)[pick]) + shift[pick])
         assert np.abs(np.corrcoef(b)[pick] - target).max() < 0.005
         assert b.std(1) == pytest.approx(a.std(1), rel=0.01)
@@ -208,3 +224,15 @@ def test_D12_measurements_give_known_answers():
     echo[:, 120:122] += 8
     edge, echo = (np.uint8(np.repeat(np.clip(v, 0, 255)[..., None], 3, -1)) for v in (edge, echo))
     assert m.edge_echoes(edge, edge) == 1 and m.edge_echoes(edge, echo) > 1.5
+
+
+@pytest.mark.parametrize("size", ((1, 1), (2, 3), (31, 200), (32, 32), (33, 500)))
+@pytest.mark.parametrize("kind", ("flat", "noise", "ramp"))
+def test_D13_odd_images_go_through(tmp_path, size, kind):
+    rng, (h, w) = np.random.default_rng(1), size
+    pixels = {"flat": np.full((h, w, 3), 90), "noise": rng.integers(0, 256, (h, w, 3)),
+              "ramp": np.repeat(np.linspace(0, 255, w).round()[None, :, None], h, 0).repeat(3, 2)}[kind]
+    Image.fromarray(np.uint8(pixels)).save(tmp_path / "x.png")
+    subprocess.run([sys.executable, "-B", ROOT / "edge_noise.py", tmp_path / "x.png", "--seed", "1"],
+                   check=True, capture_output=True)
+    assert Image.open(tmp_path / "x_FILTER.jpg").size == (w, h)

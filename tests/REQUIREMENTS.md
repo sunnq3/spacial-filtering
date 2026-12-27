@@ -57,3 +57,4 @@ the most change behind after the re-save.
 | D10 | Numbers shown in the tool | similarity within 1 point and ELA within 0.02 of the independent versions |
 | D11 | Page and command line | same defaults |
 | D12 | The measurements themselves | give the known answer on synthetic changes |
+| D13 | Odd images | 1x1, tiny, narrow, flat and pure noise images go through |
